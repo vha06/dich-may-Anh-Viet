@@ -17,14 +17,28 @@ from src.models.transformer.positional_encoding import (
     PositionalEncoding,
     SinusoidalPositionalEncoding,
 )
+from src.models.transformer.transformer import (
+    DecoderLayer,
+    EncoderLayer,
+    Transformer,
+    TransformerDecoder,
+    TransformerEncoder,
+    build_transformer,
+)
 
 __all__ = [
+    "DecoderLayer",
+    "EncoderLayer",
     "MultiHeadAttention",
     "PositionWiseFeedForward",
     "PositionalEncoding",
     "ScaledEmbedding",
     "SinusoidalPositionalEncoding",
     "SublayerConnection",
+    "Transformer",
+    "TransformerDecoder",
+    "TransformerEncoder",
+    "build_transformer",
     "create_causal_mask",
     "create_masks",
     "create_padding_mask",
