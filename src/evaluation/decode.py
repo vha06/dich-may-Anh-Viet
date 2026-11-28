@@ -12,6 +12,7 @@ from src.data.dataset import TranslationDataset
 from src.data.tokenizer import DEFAULT_MAX_SEQ_LEN, BaseTokenizer
 from src.evaluation.metrics import DEFAULT_TOKENIZE, compute_corpus_bleu
 from src.models.seq2seq_lstm import Seq2SeqLSTM
+from src.models.transformer import Transformer
 
 DEFAULT_BEAM_SIZE = 4
 DEFAULT_LENGTH_PENALTY = 0.6
@@ -291,6 +292,295 @@ def beam_search_seq2seq(
         model.train(was_training)
 
 
+def _is_transformer_model(model: Any) -> bool:
+    """Detect Transformer models cleanly via class check or encode/decode duck-typing."""
+    if isinstance(model, Transformer):
+        return True
+    if isinstance(model, Seq2SeqLSTM):
+        return False
+    return callable(getattr(model, "encode", None)) and callable(
+        getattr(model, "decode", None)
+    )
+
+
+def _resolve_src_lengths(
+    src_ids: torch.Tensor,
+    src_lengths: torch.Tensor | None,
+    pad_id: int,
+) -> torch.Tensor:
+    if src_ids.ndim != 2 or src_ids.size(0) == 0 or src_ids.size(1) == 0:
+        raise ValueError(
+            f"src_ids phai la tensor 2D (B > 0, S > 0), nhan shape {tuple(src_ids.shape)}"
+        )
+    if src_lengths is None:
+        return (src_ids != pad_id).sum(dim=1).clamp(min=1)
+    if src_lengths.ndim != 1 or src_lengths.size(0) != src_ids.size(0):
+        raise ValueError(
+            f"src_lengths phai la tensor 1D khop batch size={src_ids.size(0)}, nhan {tuple(src_lengths.shape)}"
+        )
+    return src_lengths
+
+
+def _validate_transformer_decode_args(
+    model: Any,
+    max_len: int,
+    length_penalty: float,
+    beam_size: int | None = None,
+) -> None:
+    if beam_size is not None and beam_size < 1:
+        raise ValueError(f"beam_size phai >= 1, nhan {beam_size}")
+    if length_penalty < 0.0:
+        raise ValueError(f"length_penalty phai >= 0.0, nhan {length_penalty}")
+    if max_len < 1:
+        raise ValueError(f"max_len phai >= 1, nhan {max_len}")
+    model_max_len = getattr(model, "max_len", None)
+    if isinstance(model_max_len, int) and not isinstance(model_max_len, bool):
+        if max_len > model_max_len:
+            raise ValueError(
+                f"max_len ({max_len}) vuot qua gioi han Positional Encoding cua model ({model_max_len})"
+            )
+
+
+def greedy_decode_transformer(
+    model: Any,
+    src_ids: torch.Tensor,
+    src_lengths: torch.Tensor | None = None,
+    max_len: int = DEFAULT_MAX_SEQ_LEN,
+    length_penalty: float = 0.0,
+) -> DecodeResult:
+    """Autoregressively decode a Transformer batch with Greedy Search."""
+    _validate_transformer_decode_args(model, max_len=max_len, length_penalty=length_penalty)
+    resolved_src_lengths = _resolve_src_lengths(src_ids, src_lengths, pad_id=model.pad_id)
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            batch_size = src_ids.size(0)
+            device = src_ids.device
+            enc_output, src_mask = model.encode(src_ids)
+
+            generated = torch.full(
+                (batch_size, 1), model.bos_id, dtype=torch.long, device=device
+            )
+            finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
+            cum_log_probs = torch.zeros(batch_size, dtype=torch.float32, device=device)
+
+            step_tokens: list[torch.Tensor] = []
+            step_attns: list[torch.Tensor] = []
+
+            for step in range(max_len):
+                logits, cross_attn = model.decode(
+                    generated, enc_output, src_mask=src_mask
+                )
+                logits_t = logits[:, -1, :].float()
+                masked_logits = _mask_invalid_decode_logits(
+                    logits_t, model.pad_id, model.bos_id
+                )
+                log_probs = torch.log_softmax(masked_logits, dim=-1)
+                top_logp, raw_next = log_probs.max(dim=-1)
+
+                # Finished sentences wait for longer ones without accumulating extra log_probs
+                cum_log_probs = cum_log_probs + torch.where(
+                    finished, torch.zeros_like(top_logp), top_logp
+                )
+                next_token = raw_next.masked_fill(finished, model.pad_id)
+                step_tokens.append(next_token)
+                if cross_attn is not None:
+                    step_attns.append(cross_attn[:, :, -1, :].float().mean(dim=1))
+
+                finished = finished | (next_token == model.eos_id)
+                if finished.all():
+                    break
+                # Avoid calling model.decode with T = max_len + 1 on step = max_len - 1
+                if step + 1 < max_len:
+                    generated = torch.cat([generated, next_token.unsqueeze(1)], dim=1)
+
+            token_ids_list: list[list[int]] = []
+            scores_list: list[float] = []
+            attn_list: list[torch.Tensor] | None = [] if step_attns else None
+
+            for i in range(batch_size):
+                raw_seq = [int(t[i].item()) for t in step_tokens]
+                if model.eos_id in raw_seq:
+                    l_gen = raw_seq.index(model.eos_id) + 1
+                else:
+                    l_gen = len(raw_seq)
+
+                token_ids_list.append(raw_seq[:l_gen])
+                scores_list.append(
+                    float(cum_log_probs[i].item())
+                    / _length_penalty_denom(l_gen, length_penalty)
+                )
+                if attn_list is not None:
+                    s_len_i = int(resolved_src_lengths[i].item())
+                    per_sent_attn = torch.stack(
+                        [a[i, :s_len_i] for a in step_attns[:l_gen]], dim=0
+                    )
+                    attn_list.append(per_sent_attn.detach().cpu())
+
+            return DecodeResult(
+                token_ids=token_ids_list,
+                scores=scores_list,
+                attn_weights=attn_list,
+            )
+    finally:
+        model.train(was_training)
+
+
+def beam_search_transformer(
+    model: Any,
+    src_ids: torch.Tensor,
+    src_lengths: torch.Tensor | None = None,
+    beam_size: int = DEFAULT_BEAM_SIZE,
+    length_penalty: float = DEFAULT_LENGTH_PENALTY,
+    max_len: int = DEFAULT_MAX_SEQ_LEN,
+) -> DecodeResult:
+    """Decode a Transformer batch using batched Encoder + per-sentence Beam Search."""
+    _validate_transformer_decode_args(
+        model, max_len=max_len, length_penalty=length_penalty, beam_size=beam_size
+    )
+    resolved_src_lengths = _resolve_src_lengths(src_ids, src_lengths, pad_id=model.pad_id)
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            batch_size = src_ids.size(0)
+            device = src_ids.device
+            enc_output, src_mask = model.encode(src_ids)
+
+            token_ids_list: list[list[int]] = []
+            scores_list: list[float] = []
+            attn_results: list[torch.Tensor] = []
+            has_attention = True
+
+            for i in range(batch_size):
+                s_len_i = int(resolved_src_lengths[i].item())
+                enc_out_i = enc_output[i : i + 1, :s_len_i, :]
+                src_mask_i = src_mask[i : i + 1, :, :, :s_len_i]
+
+                beam_tokens = torch.tensor(
+                    [[model.bos_id]], dtype=torch.long, device=device
+                )
+                beam_scores = torch.zeros(1, dtype=torch.float32, device=device)
+                beam_seqs: list[list[int]] = [[]]
+                beam_attns: list[list[torch.Tensor]] = [[]]
+
+                completed: list[tuple[float, list[int], list[torch.Tensor]]] = []
+                remaining_beams = beam_size
+
+                for step in range(max_len):
+                    num_active = beam_tokens.size(0)
+                    logits, cross_attn = model.decode(
+                        beam_tokens,
+                        enc_out_i.expand(num_active, -1, -1),
+                        src_mask=src_mask_i.expand(num_active, -1, -1, -1),
+                    )
+                    attn_t = (
+                        cross_attn[:, :, -1, :].float().mean(dim=1)
+                        if cross_attn is not None
+                        else None
+                    )
+                    if attn_t is None:
+                        has_attention = False
+
+                    logits_t = logits[:, -1, :].float()
+                    masked_logits = _mask_invalid_decode_logits(
+                        logits_t, model.pad_id, model.bos_id
+                    )
+                    log_probs = torch.log_softmax(masked_logits, dim=-1)
+                    vocab_size = log_probs.size(-1)
+
+                    total_scores = beam_scores.unsqueeze(1) + log_probs
+                    flat_scores = total_scores.reshape(-1)
+                    k_cand = min(remaining_beams, flat_scores.numel())
+                    top_scores, top_indices = torch.topk(flat_scores, k=k_cand)
+
+                    next_parents: list[int] = []
+                    next_tokens: list[int] = []
+                    next_scores: list[float] = []
+                    next_seqs: list[list[int]] = []
+                    next_attns: list[list[torch.Tensor]] = []
+
+                    for cand_score, flat_idx in zip(top_scores, top_indices):
+                        flat_val = int(flat_idx.item())
+                        p_idx = flat_val // vocab_size
+                        tok_id = flat_val % vocab_size
+                        score_val = float(cand_score.item())
+
+                        seq = beam_seqs[p_idx] + [tok_id]
+                        attn_hist = (
+                            beam_attns[p_idx] + [attn_t[p_idx].detach().cpu()]
+                            if attn_t is not None
+                            else []
+                        )
+
+                        if tok_id == model.eos_id:
+                            norm_score = score_val / _length_penalty_denom(
+                                len(seq), length_penalty
+                            )
+                            completed.append((norm_score, seq, attn_hist))
+                            remaining_beams -= 1
+                        else:
+                            next_parents.append(p_idx)
+                            next_tokens.append(tok_id)
+                            next_scores.append(score_val)
+                            next_seqs.append(seq)
+                            next_attns.append(attn_hist)
+
+                    if remaining_beams <= 0 or not next_tokens:
+                        break
+
+                    beam_scores = torch.tensor(
+                        next_scores, dtype=torch.float32, device=device
+                    )
+                    beam_seqs = next_seqs
+                    beam_attns = next_attns
+
+                    # Do not extend beam_tokens past max_len on the final iteration
+                    if step + 1 < max_len:
+                        parent_tensor = torch.tensor(
+                            next_parents, dtype=torch.long, device=device
+                        )
+                        next_tok_col = torch.tensor(
+                            next_tokens, dtype=torch.long, device=device
+                        ).unsqueeze(1)
+                        beam_tokens = torch.cat(
+                            [beam_tokens.index_select(0, parent_tensor), next_tok_col],
+                            dim=1,
+                        )
+
+                if completed:
+                    best_score, best_seq, best_attn = max(
+                        completed, key=lambda item: item[0]
+                    )
+                else:
+                    best_idx = max(
+                        range(len(beam_seqs)),
+                        key=lambda idx: float(beam_scores[idx].item())
+                        / _length_penalty_denom(len(beam_seqs[idx]), length_penalty),
+                    )
+                    best_seq = beam_seqs[best_idx]
+                    best_score = float(beam_scores[best_idx].item()) / _length_penalty_denom(
+                        len(best_seq), length_penalty
+                    )
+                    best_attn = beam_attns[best_idx]
+
+                token_ids_list.append(best_seq)
+                scores_list.append(best_score)
+                if has_attention and best_attn:
+                    attn_results.append(torch.stack(best_attn, dim=0))
+
+            return DecodeResult(
+                token_ids=token_ids_list,
+                scores=scores_list,
+                attn_weights=attn_results if has_attention and attn_results else None,
+            )
+    finally:
+        model.train(was_training)
+
+
 def translate_dataloader(
     model: Any,
     dataloader: DataLoader,
@@ -330,6 +620,7 @@ def translate_dataloader(
     else:
         target_device = torch.device(device)
 
+    use_transformer = _is_transformer_model(model)
     was_training = model.training
     model.eval()
     predictions: list[str] = []
@@ -343,6 +634,20 @@ def translate_dataloader(
 
                 if decode_fn is not None:
                     result = decode_fn(model, src_ids, src_lengths, max_len=max_len)
+                elif use_transformer:
+                    if norm_strategy == "greedy":
+                        result = greedy_decode_transformer(
+                            model, src_ids, src_lengths, max_len=max_len
+                        )
+                    else:
+                        result = beam_search_transformer(
+                            model,
+                            src_ids,
+                            src_lengths,
+                            beam_size=beam_size,
+                            length_penalty=length_penalty,
+                            max_len=max_len,
+                        )
                 elif norm_strategy == "greedy":
                     result = greedy_decode_seq2seq(
                         model, src_ids, src_lengths, max_len=max_len
