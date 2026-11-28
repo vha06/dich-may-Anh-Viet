@@ -17,6 +17,7 @@ import yaml
 from src.data.dataset import build_dataloaders
 from src.data.tokenizer import PAD_ID, load_tokenizer
 from src.models.seq2seq_lstm import build_seq2seq_lstm
+from src.models.transformer import build_transformer
 from src.training import Trainer, build_loss_pair, build_scheduler
 
 
@@ -59,10 +60,29 @@ def build_model_from_config(cfg: dict[str, Any]) -> nn.Module:
     if arch == "seq2seq_lstm":
         return build_seq2seq_lstm(**model_cfg)
     if arch == "transformer":
-        raise NotImplementedError(
-            "Kien truc 'transformer' se duoc bo sung o Giai doan 3 (Tuan 3)."
-        )
+        return build_transformer(**model_cfg)
     raise ValueError(f"Khong ho tro kien truc model.arch={arch!r}")
+
+
+def build_optimizer_from_config(
+    model: nn.Module,
+    train_cfg: dict[str, Any],
+) -> torch.optim.Optimizer:
+    """Build Adam optimizer with explicit float casting safe for PyYAML values."""
+    lr = float(train_cfg.get("lr", 1e-3))
+    weight_decay = float(train_cfg.get("weight_decay", 0.0))
+    eps = float(train_cfg.get("eps", 1e-8))
+    raw_betas = train_cfg.get("betas", (0.9, 0.999))
+    if isinstance(raw_betas, (str, bytes)) or not hasattr(raw_betas, "__len__") or len(raw_betas) != 2:
+        raise ValueError(f"training.betas phai gom dung 2 phan tu, nhan {raw_betas!r}")
+    betas = (float(raw_betas[0]), float(raw_betas[1]))
+    return torch.optim.Adam(
+        model.parameters(),
+        lr=lr,
+        betas=betas,
+        eps=eps,
+        weight_decay=weight_decay,
+    )
 
 
 def _init_wandb_run(
@@ -205,11 +225,7 @@ def main() -> int:
     model = build_model_from_config(cfg)
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=float(train_cfg.get("lr", 1e-3)),
-        weight_decay=float(train_cfg.get("weight_decay", 0.0)),
-    )
+    optimizer = build_optimizer_from_config(model, train_cfg)
     sched_params = dict(train_cfg.get("scheduler_params", {}))
     scheduler = build_scheduler(
         optimizer,
