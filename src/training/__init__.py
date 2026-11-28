@@ -8,6 +8,7 @@ from src.training.losses import (
     compute_perplexity,
 )
 from src.training.schedulers import (
+    MultiStepScheduler,
     NoamScheduler,
     PlateauScheduler,
     build_scheduler,
@@ -20,6 +21,7 @@ __all__ = [
     "build_loss_fn",
     "build_loss_pair",
     "compute_perplexity",
+    "MultiStepScheduler",
     "NoamScheduler",
     "PlateauScheduler",
     "build_scheduler",

@@ -16,8 +16,6 @@ import yaml
 
 from src.data.dataset import build_dataloaders
 from src.data.tokenizer import PAD_ID, load_tokenizer
-from src.models.seq2seq_lstm import build_seq2seq_lstm
-from src.models.transformer import build_transformer
 from src.training import Trainer, build_loss_pair, build_scheduler
 
 
@@ -56,11 +54,31 @@ def resolve_device(device_arg: str = "auto") -> torch.device:
 def build_model_from_config(cfg: dict[str, Any]) -> nn.Module:
     """Instantiate an NMT architecture from the `model` block of a YAML config."""
     model_cfg = dict(cfg["model"])
-    arch = str(model_cfg.pop("arch", "seq2seq_lstm")).strip().lower()
+    raw_arch = model_cfg.pop("arch", None)
+    if raw_arch is None:
+        raw_arch = model_cfg.pop("type", "seq2seq_lstm")
+    else:
+        model_cfg.pop("type", None)
+    arch = str(raw_arch).strip().lower()
+
     if arch == "seq2seq_lstm":
-        return build_seq2seq_lstm(**model_cfg)
+        import src.models.seq2seq_lstm as seq2seq_pkg
+
+        if hasattr(seq2seq_pkg, "build_seq2seq_lstm"):
+            return seq2seq_pkg.build_seq2seq_lstm(**model_cfg)
+        model_cfg.setdefault("pad_id", PAD_ID)
+        return seq2seq_pkg.Seq2SeqLSTM(**model_cfg)
+
     if arch == "transformer":
+        try:
+            from src.models.transformer import build_transformer
+        except ImportError as exc:
+            raise ImportError(
+                "Chua co package `src.models.transformer` tren nhanh hien tai "
+                "(hay merge Mang 3 truoc khi chay model.arch='transformer')."
+            ) from exc
         return build_transformer(**model_cfg)
+
     raise ValueError(f"Khong ho tro kien truc model.arch={arch!r}")
 
 
@@ -68,7 +86,8 @@ def build_optimizer_from_config(
     model: nn.Module,
     train_cfg: dict[str, Any],
 ) -> torch.optim.Optimizer:
-    """Build Adam optimizer with explicit float casting safe for PyYAML values."""
+    """Build Adam or AdamW optimizer with explicit float casting safe for PyYAML values."""
+    opt_type = str(train_cfg.get("optimizer_type", "adam")).strip().lower()
     lr = float(train_cfg.get("lr", 1e-3))
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
     eps = float(train_cfg.get("eps", 1e-8))
@@ -76,12 +95,25 @@ def build_optimizer_from_config(
     if isinstance(raw_betas, (str, bytes)) or not hasattr(raw_betas, "__len__") or len(raw_betas) != 2:
         raise ValueError(f"training.betas phai gom dung 2 phan tu, nhan {raw_betas!r}")
     betas = (float(raw_betas[0]), float(raw_betas[1]))
-    return torch.optim.Adam(
-        model.parameters(),
-        lr=lr,
-        betas=betas,
-        eps=eps,
-        weight_decay=weight_decay,
+
+    if opt_type == "adam":
+        return torch.optim.Adam(
+            model.parameters(),
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+        )
+    if opt_type == "adamw":
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+        )
+    raise ValueError(
+        f"Khong ho tro optimizer_type={opt_type!r}; chi ho tro 'adam' hoac 'adamw'."
     )
 
 
@@ -209,12 +241,14 @@ def main() -> int:
     src_tok = load_tokenizer(tokenizer_dir / f"{tok_type}_en.json", tokenizer_type=tok_type)
     tgt_tok = load_tokenizer(tokenizer_dir / f"{tok_type}_vi.json", tokenizer_type=tok_type)
 
+    batch_size = int(data_cfg.get("batch_size", 64))
+    grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
     pin_memory = bool(data_cfg.get("pin_memory", device.type == "cuda"))
     loaders = build_dataloaders(
         processed_dir=data_cfg["processed_dir"],
         src_tokenizer=src_tok,
         tgt_tokenizer=tgt_tok,
-        batch_size=int(data_cfg.get("batch_size", 64)),
+        batch_size=batch_size,
         max_len=int(data_cfg.get("max_len", 128)),
         pre_tokenize=True,
         num_workers=int(data_cfg.get("num_workers", 0)),
@@ -227,9 +261,12 @@ def main() -> int:
 
     optimizer = build_optimizer_from_config(model, train_cfg)
     sched_params = dict(train_cfg.get("scheduler_params", {}))
+    raw_sched_type = train_cfg.get("scheduler_type", "plateau")
     scheduler = build_scheduler(
         optimizer,
-        scheduler_type=str(train_cfg.get("scheduler_type", "plateau")),
+        scheduler_type=(
+            None if raw_sched_type is None else str(raw_sched_type)
+        ),
         **sched_params,
     )
     train_loss_fn, eval_loss_fn = build_loss_pair(
@@ -242,6 +279,9 @@ def main() -> int:
         disable_wandb=args.no_wandb,
         resume_path=str(args.resume) if args.resume is not None else None,
     )
+
+    raw_min_tf = train_cfg.get("min_teacher_forcing_ratio")
+    min_tf_ratio = None if raw_min_tf is None else float(raw_min_tf)
 
     trainer = Trainer(
         model=model,
@@ -259,7 +299,9 @@ def main() -> int:
         use_amp=bool(train_cfg.get("use_amp", True)),
         amp_dtype=str(train_cfg.get("amp_dtype", "auto")),
         grad_clip=float(train_cfg.get("grad_clip", 1.0)),
+        grad_accum_steps=grad_accum_steps,
         teacher_forcing_ratio=float(train_cfg.get("teacher_forcing_ratio", 1.0)),
+        min_teacher_forcing_ratio=min_tf_ratio,
         save_best_by=str(train_cfg.get("save_best_by", "val_bleu")),
         early_stopping_patience=int(train_cfg.get("early_stopping_patience", 5)),
         eval_decode_strategy=str(train_cfg.get("eval_decode_strategy", "greedy")),
@@ -279,6 +321,7 @@ def main() -> int:
     print(
         f"=== Huan luyen [{exp_cfg['name']}] | device={device} | "
         f"amp={trainer.amp_enabled} ({trainer.amp_torch_dtype}) | "
+        f"batch={batch_size}x{grad_accum_steps}={batch_size * grad_accum_steps} | "
         f"params={total_params:,} | wandb={'ON' if wandb_run else 'OFF'} ==="
     )
 

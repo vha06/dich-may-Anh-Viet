@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from src.data.dataset import TranslationDataset, create_dataloader
-from src.data.tokenizer import BOS_ID, EOS_ID, PAD_ID, load_tokenizer
+from src.data.tokenizer import BOS_ID, EOS_ID, PAD_ID, UNK_ID, load_tokenizer
 from src.evaluation import (
     DecodeResult,
     beam_search_transformer,
@@ -395,6 +395,70 @@ class TestTransformerDecoding(unittest.TestCase):
             self.assertIn("val_loss", val_stats)
             self.assertIn("val_bleu", val_stats)
             self.assertEqual(val_stats["val_num_sentences"], 4)
+
+    def test_suppress_unk_flag_for_transformer_greedy_beam_and_dataloader(self) -> None:
+        torch.manual_seed(42)
+        model = build_transformer(
+            src_vocab_size=32,
+            tgt_vocab_size=32,
+            d_model=32,
+            num_heads=4,
+            num_layers=2,
+            d_ff=64,
+            dropout=0.0,
+            tie_output_projection=False,
+        )
+        with torch.no_grad():
+            model.output_projection.weight.zero_()
+            assert model.output_projection.bias is not None
+            model.output_projection.bias.fill_(-100.0)
+            model.output_projection.bias[UNK_ID] = 100.0
+            model.output_projection.bias[5] = 50.0
+            model.output_projection.bias[6] = 40.0
+
+        src_ids = torch.tensor([[5, 6, 7], [8, 9, PAD_ID]], dtype=torch.long)
+        res_allow_g = greedy_decode_transformer(model, src_ids, max_len=4, suppress_unk=False)
+        res_allow_b = beam_search_transformer(model, src_ids, beam_size=2, max_len=4, suppress_unk=False)
+        self.assertEqual(res_allow_g.token_ids, [[UNK_ID] * 4, [UNK_ID] * 4])
+        self.assertEqual(res_allow_b.token_ids, [[UNK_ID] * 4, [UNK_ID] * 4])
+
+        res_block_g = greedy_decode_transformer(model, src_ids, max_len=4, suppress_unk=True)
+        res_block_b = beam_search_transformer(model, src_ids, beam_size=2, max_len=4, suppress_unk=True)
+        self.assertEqual(res_block_g.token_ids, [[5] * 4, [5] * 4])
+        self.assertEqual(res_block_b.token_ids, [[5] * 4, [5] * 4])
+
+        class _SimpleTok:
+            pad_id = PAD_ID
+            bos_id = BOS_ID
+            eos_id = EOS_ID
+            unk_id = UNK_ID
+
+            def encode(self, text: str, add_special_tokens: bool = True, max_len: int | None = None) -> list[int]:
+                ids = [5, 6]
+                if add_special_tokens:
+                    ids = [BOS_ID] + ids + [EOS_ID]
+                return ids[:max_len] if max_len else ids
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                return " ".join(
+                    "<unk>" if i == UNK_ID else f"w{i}"
+                    for i in ids
+                    if not (skip_special_tokens and i in (PAD_ID, BOS_ID, EOS_ID))
+                )
+
+        tok: Any = _SimpleTok()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            p = Path(tmp_dir)
+            (p / "val.en").write_text("hello world\n", encoding="utf-8")
+            (p / "val.vi").write_text("xin chao\n", encoding="utf-8")
+            ds = TranslationDataset(p / "val.en", p / "val.vi", tok, tok, max_len=16)
+            loader = create_dataloader(ds, batch_size=1, shuffle=False)
+            out_allow = translate_dataloader(model, loader, tok, strategy="greedy", max_len=3, suppress_unk=False)
+            out_block = translate_dataloader(model, loader, tok, strategy="greedy", max_len=3, suppress_unk=True)
+            self.assertFalse(out_allow["suppress_unk"])
+            self.assertTrue(out_block["suppress_unk"])
+            self.assertEqual(out_allow["predictions"][0], "<unk> <unk> <unk>")
+            self.assertEqual(out_block["predictions"][0], "w5 w5 w5")
 
 
 def main() -> int:

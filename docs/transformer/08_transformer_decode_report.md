@@ -21,13 +21,14 @@ flowchart TD
     BDEC --> BTOP["Top-k mở rộng beam, nhánh thắng kéo theo attn_hist<br/>Gặp EOS -> hoàn tất với Google NMT length penalty<br/>Hết max_len chưa EOS -> fallback nhánh đang chạy tốt nhất"]
 ```
 
-- **Điều phối tự động trong `translate_dataloader`:** Sử dụng `_is_transformer_model(model)` để tự rẽ nhánh sang `greedy_decode_transformer` / `beam_search_transformer` cho Transformer (còn `Seq2SeqLSTM` giữ nguyên lộ trình cũ). Nhờ vậy `Trainer.validate()` và `scripts/evaluate.py` hoạt động ngay với cả hai kiến trúc mà không cần sửa chữ ký gọi hàm.
+- **Điều phối tự động trong `translate_dataloader`:** Sử dụng `_is_transformer_model(model)` (kèm **lazy import** `try ... except ImportError` cho `Seq2SeqLSTM` và `Transformer`) để tự rẽ nhánh sang `greedy_decode_transformer` / `beam_search_transformer` cho Transformer hoặc `greedy_decode_seq2seq` / `beam_search_seq2seq` cho cả hai biến thể `Seq2SeqLSTM` (`Hà` và `Hưng` có `Input Feeding`, hỗ trợ trích xuất `attn_weights` từ cả hai). Nhờ vậy `Trainer.validate()` và `scripts/evaluate.py` hoạt động ngay trên mọi nhánh mà không cần sửa chữ ký gọi hàm.
 
 ---
 
 ## 2. Các Điểm Kỹ thuật Trọng tâm
 
 - **An toàn chế độ & không tích lũy gradient:** Cả `greedy_decode_transformer` lẫn `beam_search_transformer` đều bọc trong `was_training = model.training; model.eval(); try: with torch.no_grad(): ... finally: model.train(was_training)`.
+- **Che token đặc biệt thống nhất (`suppress_unk`):** Mặc định luôn che `<pad>` và `<bos>` về `-inf`; bổ sung cờ `suppress_unk: bool = False` truyền xuyên suốt từ `translate_dataloader` xuống cả 4 hàm Greedy/Beam để cho phép chặn thêm `<unk>` đồng nhất giữa Seq2Seq và Transformer khi cần đối chứng.
 - **Đóng băng xác suất câu đã hoàn thành:** Trong `greedy_decode_transformer`, các câu `finished[i] == True` được cộng `0.0` qua `torch.where(finished, torch.zeros_like(top_logp), top_logp)` ở các bước chờ câu dài hơn.
 - **Bảo vệ biên `max_len == model.max_len`:** Cả hai vòng lặp `for step in range(max_len):` chỉ mở rộng `generated` / `beam_tokens` khi `step + 1 < max_len`, không bao giờ gọi `model.decode` với chuỗi dài `max_len + 1`, đồng thời kiểm tra sớm `max_len > model.max_len`.
 - **Hợp đồng `DecodeResult.attn_weights`:** Trung bình qua $H$ heads ở tầng Cross-Attention cuối tạo ma trận 2D `(L_gen_i, S_i)` chuẩn xác (`sum(dim=-1) == 1.0`, khớp chiều dài `token_ids[i]` và số token thực nguồn `src_lengths[i]`).
@@ -37,8 +38,7 @@ flowchart TD
 ## 3. Kết quả Kiểm thử Tự động & Hồi quy
 
 Kiểm chứng trong môi trường `learn_ai` (CPU `float32` & CUDA):
-- `python -m tests.test_transformer_decode`: **Ran 6 tests in `2.097s` $\rightarrow$ OK**
-- `pytest tests/test_transformer_decode.py tests/test_decode.py tests/test_transformer_model.py -v`: **19 passed in `6.60s`** (0 hồi quy trên bộ test Seq2Seq LSTM [`tests/test_decode.py`](../../tests/test_decode.py))
+- `pytest -v` toàn bộ dự án (gồm `tests/test_transformer_decode.py` **7 tests** và `tests/test_decode.py` **7 tests**): **`83 passed in 28.51s`** *(0 hồi quy trên bộ test Seq2Seq LSTM & Transformer)*.
 
 | Ca kiểm thử | Nội dung xác minh chính | Kết quả |
 | :--- | :--- | :---: |
@@ -48,3 +48,4 @@ Kiểm chứng trong môi trường `learn_ai` (CPU `float32` & CUDA):
 | `test_exact_max_len_boundary_fallback_and_attn_contract` | Ép không ra `<eos>` tại `max_len == model.max_len == 8`: không gọi `decode` dài `9`, fallback nhánh chạy tốt nhất, `attn_weights` shape `(8, S_i)`, tổng hàng `1.0` | **PASS** |
 | `test_translate_dataloader_auto_dispatch_cpu_and_cuda` | Tự động điều phối Greedy & Beam cho Transformer trên CPU & CUDA không cần `decode_fn` | **PASS** |
 | `test_real_val_batch_and_trainer_validate_integration_optional` | Tích hợp trực tiếp trên batch thật `val.en`/`val.vi` qua `translate_dataloader` và `Trainer.validate(max_batches=1)` | **PASS** |
+| `test_suppress_unk_flag_for_transformer_greedy_beam_and_dataloader` | Xác nhận cờ `suppress_unk=True/False` hoạt động đồng nhất trên Greedy, Beam và `translate_dataloader` | **PASS** |

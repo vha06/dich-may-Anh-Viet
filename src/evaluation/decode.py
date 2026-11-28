@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -9,10 +10,31 @@ import torch
 from torch.utils.data import DataLoader, RandomSampler
 
 from src.data.dataset import TranslationDataset
-from src.data.tokenizer import DEFAULT_MAX_SEQ_LEN, BaseTokenizer
+from src.data.tokenizer import (
+    BOS_ID,
+    DEFAULT_MAX_SEQ_LEN,
+    EOS_ID,
+    PAD_ID,
+    UNK_ID,
+    BaseTokenizer,
+)
 from src.evaluation.metrics import DEFAULT_TOKENIZE, compute_corpus_bleu
-from src.models.seq2seq_lstm import Seq2SeqLSTM
-from src.models.transformer import Transformer
+
+_SEQ2SEQ_CLS: type[Any] | None
+try:
+    from src.models.seq2seq_lstm import Seq2SeqLSTM as _Seq2SeqCls
+
+    _SEQ2SEQ_CLS = _Seq2SeqCls
+except ImportError:
+    _SEQ2SEQ_CLS = None
+
+_TRANSFORMER_CLS: type[Any] | None
+try:
+    from src.models.transformer import Transformer as _TransformerCls
+
+    _TRANSFORMER_CLS = _TransformerCls
+except ImportError:
+    _TRANSFORMER_CLS = None
 
 DEFAULT_BEAM_SIZE = 4
 DEFAULT_LENGTH_PENALTY = 0.6
@@ -42,30 +64,77 @@ def _length_penalty_denom(length: int, alpha: float) -> float:
     return float(((5.0 + max(length, 1)) / 6.0) ** alpha)
 
 
+def _resolve_special_ids(
+    model: Any,
+    pad_id: int | None = None,
+    bos_id: int | None = None,
+    eos_id: int | None = None,
+    unk_id: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Resolve (pad_id, bos_id, eos_id, unk_id) from explicit args, model attrs, or defaults."""
+    resolved_pad = pad_id if pad_id is not None else getattr(model, "pad_id", PAD_ID)
+    resolved_bos = bos_id if bos_id is not None else getattr(model, "bos_id", BOS_ID)
+    resolved_eos = eos_id if eos_id is not None else getattr(model, "eos_id", EOS_ID)
+    resolved_unk = unk_id if unk_id is not None else getattr(model, "unk_id", UNK_ID)
+    return int(resolved_pad), int(resolved_bos), int(resolved_eos), int(resolved_unk)
+
+
+def _is_hung_seq2seq(model: Any) -> bool:
+    """Detect Hưng's Seq2SeqLSTM variant (pad=True src_mask and 5-tuple input-feeding decoder)."""
+    decoder = getattr(model, "decoder", None)
+    if decoder is None:
+        return False
+    if hasattr(decoder, "input_feeding"):
+        return True
+    try:
+        params = set(inspect.signature(decoder.forward).parameters.keys())
+    except (TypeError, ValueError):
+        return False
+    return ("attn_hidden" in params) or ("cell" in params)
+
+
 def _mask_invalid_decode_logits(
     logits: torch.Tensor,
     pad_id: int,
     bos_id: int,
+    unk_id: int | None = None,
+    suppress_unk: bool = False,
 ) -> torch.Tensor:
-    """Mask <pad> and <bos> logits to -inf before log_softmax during decoding."""
+    """Mask <pad>, <bos>, and optionally <unk> logits to -inf before log_softmax during decoding."""
     masked = logits.clone()
     masked[..., pad_id] = float("-inf")
     masked[..., bos_id] = float("-inf")
+    if suppress_unk and unk_id is not None:
+        masked[..., unk_id] = float("-inf")
     return masked
 
 
 def greedy_decode_seq2seq(
-    model: Seq2SeqLSTM,
+    model: Any,
     src_ids: torch.Tensor,
-    src_lengths: torch.Tensor,
+    src_lengths: torch.Tensor | None = None,
     max_len: int = DEFAULT_MAX_SEQ_LEN,
     length_penalty: float = 0.0,
+    *,
+    suppress_unk: bool = False,
+    pad_id: int | None = None,
+    bos_id: int | None = None,
+    eos_id: int | None = None,
+    unk_id: int | None = None,
 ) -> DecodeResult:
-    """Decode a batch in parallel with Greedy Search while preserving model train/eval mode."""
+    """Decode a Seq2Seq batch in parallel with Greedy Search while preserving train/eval mode."""
     if max_len < 1:
         raise ValueError(f"max_len phai >= 1, nhan {max_len}")
     if length_penalty < 0.0:
         raise ValueError(f"length_penalty phai >= 0.0, nhan {length_penalty}")
+
+    resolved_pad_id, resolved_bos_id, resolved_eos_id, resolved_unk_id = _resolve_special_ids(
+        model, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id, unk_id=unk_id
+    )
+    resolved_src_lengths = _resolve_src_lengths(
+        src_ids, src_lengths, pad_id=resolved_pad_id
+    )
+    is_hung = _is_hung_seq2seq(model)
 
     was_training = model.training
     model.eval()
@@ -73,27 +142,49 @@ def greedy_decode_seq2seq(
         with torch.no_grad():
             batch_size = src_ids.size(0)
             device = src_ids.device
-            src_mask = src_ids != model.pad_id
-            encoder_outputs, hidden = model.encoder(src_ids, src_lengths)
+
+            if is_hung:
+                src_mask_pad = src_ids == resolved_pad_id
+                encoder_outputs, (h_state, c_state) = model.encoder(src_ids, src_mask_pad)
+                attn_hidden: torch.Tensor | None = None
+            else:
+                src_mask_valid = src_ids != resolved_pad_id
+                encoder_outputs, hidden = model.encoder(src_ids, resolved_src_lengths)
 
             input_token = torch.full(
-                (batch_size,), model.bos_id, dtype=torch.long, device=device
+                (batch_size,), resolved_bos_id, dtype=torch.long, device=device
             )
             finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
-            cum_log_probs = torch.zeros(batch_size, dtype=torch.float, device=device)
+            cum_log_probs = torch.zeros(batch_size, dtype=torch.float32, device=device)
 
             step_tokens: list[torch.Tensor] = []
             step_attns: list[torch.Tensor] = []
 
             for _ in range(max_len):
-                logits_t, hidden, attn_t = model.decoder(
-                    input_token,
-                    hidden,
-                    encoder_outputs=encoder_outputs,
-                    src_mask=src_mask,
-                )
+                if is_hung:
+                    logits_t, h_state, c_state, attn_t, attn_hidden = model.decoder(
+                        input_token,
+                        h_state.contiguous(),
+                        c_state.contiguous(),
+                        encoder_outputs,
+                        src_mask_pad,
+                        attn_hidden,
+                    )
+                    logits_t = logits_t.float()
+                else:
+                    logits_t, hidden, attn_t = model.decoder(
+                        input_token,
+                        hidden,
+                        encoder_outputs=encoder_outputs,
+                        src_mask=src_mask_valid,
+                    )
+
                 masked_logits = _mask_invalid_decode_logits(
-                    logits_t, model.pad_id, model.bos_id
+                    logits_t,
+                    resolved_pad_id,
+                    resolved_bos_id,
+                    unk_id=resolved_unk_id,
+                    suppress_unk=suppress_unk,
                 )
                 log_probs = torch.log_softmax(masked_logits, dim=-1)
                 top_logp, raw_next = log_probs.max(dim=-1)
@@ -101,12 +192,12 @@ def greedy_decode_seq2seq(
                 cum_log_probs = cum_log_probs + torch.where(
                     finished, torch.zeros_like(top_logp), top_logp
                 )
-                next_token = raw_next.masked_fill(finished, model.pad_id)
+                next_token = raw_next.masked_fill(finished, resolved_pad_id)
                 step_tokens.append(next_token)
                 if attn_t is not None:
                     step_attns.append(attn_t)
 
-                finished = finished | (next_token == model.eos_id)
+                finished = finished | (next_token == resolved_eos_id)
                 if finished.all():
                     break
                 input_token = next_token
@@ -117,8 +208,8 @@ def greedy_decode_seq2seq(
 
             for i in range(batch_size):
                 raw_seq = [int(t[i].item()) for t in step_tokens]
-                if model.eos_id in raw_seq:
-                    l_gen = raw_seq.index(model.eos_id) + 1
+                if resolved_eos_id in raw_seq:
+                    l_gen = raw_seq.index(resolved_eos_id) + 1
                 else:
                     l_gen = len(raw_seq)
 
@@ -128,9 +219,9 @@ def greedy_decode_seq2seq(
                     / _length_penalty_denom(l_gen, length_penalty)
                 )
                 if attn_list is not None:
-                    s_len_i = int(src_lengths[i].item())
+                    s_len_i = int(resolved_src_lengths[i].item())
                     per_sent_attn = torch.stack(
-                        [a[i, :s_len_i] for a in step_attns[:l_gen]], dim=0
+                        [a[i, :s_len_i].float() for a in step_attns[:l_gen]], dim=0
                     )
                     attn_list.append(per_sent_attn.detach().cpu())
 
@@ -144,20 +235,34 @@ def greedy_decode_seq2seq(
 
 
 def beam_search_seq2seq(
-    model: Seq2SeqLSTM,
+    model: Any,
     src_ids: torch.Tensor,
-    src_lengths: torch.Tensor,
+    src_lengths: torch.Tensor | None = None,
     beam_size: int = DEFAULT_BEAM_SIZE,
     length_penalty: float = DEFAULT_LENGTH_PENALTY,
     max_len: int = DEFAULT_MAX_SEQ_LEN,
+    *,
+    suppress_unk: bool = False,
+    pad_id: int | None = None,
+    bos_id: int | None = None,
+    eos_id: int | None = None,
+    unk_id: int | None = None,
 ) -> DecodeResult:
-    """Decode a batch using batched Encoder + per-sentence Beam Search with length penalty."""
+    """Decode a Seq2Seq batch using batched Encoder + per-sentence Beam Search with length penalty."""
     if beam_size < 1:
         raise ValueError(f"beam_size phai >= 1, nhan {beam_size}")
     if length_penalty < 0.0:
         raise ValueError(f"length_penalty phai >= 0.0, nhan {length_penalty}")
     if max_len < 1:
         raise ValueError(f"max_len phai >= 1, nhan {max_len}")
+
+    resolved_pad_id, resolved_bos_id, resolved_eos_id, resolved_unk_id = _resolve_special_ids(
+        model, pad_id=pad_id, bos_id=bos_id, eos_id=eos_id, unk_id=unk_id
+    )
+    resolved_src_lengths = _resolve_src_lengths(
+        src_ids, src_lengths, pad_id=resolved_pad_id
+    )
+    is_hung = _is_hung_seq2seq(model)
 
     was_training = model.training
     model.eval()
@@ -166,8 +271,14 @@ def beam_search_seq2seq(
             batch_size = src_ids.size(0)
             device = src_ids.device
 
-            # Run Encoder once across the entire batch before decoding per sentence
-            encoder_outputs, (h_enc, c_enc) = model.encoder(src_ids, src_lengths)
+            if is_hung:
+                encoder_outputs, (h_enc, c_enc) = model.encoder(
+                    src_ids, src_ids == resolved_pad_id
+                )
+            else:
+                encoder_outputs, (h_enc, c_enc) = model.encoder(
+                    src_ids, resolved_src_lengths
+                )
 
             token_ids_list: list[list[int]] = []
             scores_list: list[float] = []
@@ -175,16 +286,21 @@ def beam_search_seq2seq(
             has_attention = True
 
             for i in range(batch_size):
-                s_len_i = int(src_lengths[i].item())
+                s_len_i = int(resolved_src_lengths[i].item())
                 enc_out_i = encoder_outputs[i : i + 1, :s_len_i, :]
-                src_mask_i = torch.ones((1, s_len_i), dtype=torch.bool, device=device)
+                src_mask_i = (
+                    torch.zeros((1, s_len_i), dtype=torch.bool, device=device)
+                    if is_hung
+                    else torch.ones((1, s_len_i), dtype=torch.bool, device=device)
+                )
 
                 h_active = h_enc[:, i : i + 1, :].contiguous()
                 c_active = c_enc[:, i : i + 1, :].contiguous()
+                attn_hidden_active: torch.Tensor | None = None
                 input_tokens = torch.tensor(
-                    [model.bos_id], dtype=torch.long, device=device
+                    [resolved_bos_id], dtype=torch.long, device=device
                 )
-                beam_scores = torch.zeros(1, dtype=torch.float, device=device)
+                beam_scores = torch.zeros(1, dtype=torch.float32, device=device)
                 beam_seqs: list[list[int]] = [[]]
                 beam_attns: list[list[torch.Tensor]] = [[]]
 
@@ -193,17 +309,34 @@ def beam_search_seq2seq(
 
                 for _ in range(max_len):
                     num_active = input_tokens.size(0)
-                    logits_t, (h_next, c_next), attn_t = model.decoder(
-                        input_tokens,
-                        (h_active, c_active),
-                        encoder_outputs=enc_out_i.expand(num_active, -1, -1),
-                        src_mask=src_mask_i.expand(num_active, -1),
-                    )
+                    if is_hung:
+                        logits_t, h_next, c_next, attn_t, attn_hidden_next = model.decoder(
+                            input_tokens,
+                            h_active.contiguous(),
+                            c_active.contiguous(),
+                            enc_out_i.expand(num_active, -1, -1),
+                            src_mask_i.expand(num_active, -1),
+                            attn_hidden_active,
+                        )
+                        logits_t = logits_t.float()
+                    else:
+                        logits_t, (h_next, c_next), attn_t = model.decoder(
+                            input_tokens,
+                            (h_active, c_active),
+                            encoder_outputs=enc_out_i.expand(num_active, -1, -1),
+                            src_mask=src_mask_i.expand(num_active, -1),
+                        )
+                        attn_hidden_next = None
+
                     if attn_t is None:
                         has_attention = False
 
                     masked_logits = _mask_invalid_decode_logits(
-                        logits_t, model.pad_id, model.bos_id
+                        logits_t,
+                        resolved_pad_id,
+                        resolved_bos_id,
+                        unk_id=resolved_unk_id,
+                        suppress_unk=suppress_unk,
                     )
                     log_probs = torch.log_softmax(masked_logits, dim=-1)
                     vocab_size = log_probs.size(-1)
@@ -227,12 +360,12 @@ def beam_search_seq2seq(
 
                         seq = beam_seqs[p_idx] + [tok_id]
                         attn_hist = (
-                            beam_attns[p_idx] + [attn_t[p_idx].detach().cpu()]
+                            beam_attns[p_idx] + [attn_t[p_idx].float().detach().cpu()]
                             if attn_t is not None
                             else []
                         )
 
-                        if tok_id == model.eos_id:
+                        if tok_id == resolved_eos_id:
                             norm_score = score_val / _length_penalty_denom(
                                 len(seq), length_penalty
                             )
@@ -255,10 +388,14 @@ def beam_search_seq2seq(
                         next_tokens, dtype=torch.long, device=device
                     )
                     beam_scores = torch.tensor(
-                        next_scores, dtype=torch.float, device=device
+                        next_scores, dtype=torch.float32, device=device
                     )
                     h_active = h_next.index_select(1, parent_tensor).contiguous()
                     c_active = c_next.index_select(1, parent_tensor).contiguous()
+                    if is_hung and attn_hidden_next is not None:
+                        attn_hidden_active = attn_hidden_next.index_select(
+                            0, parent_tensor
+                        ).contiguous()
                     beam_seqs = next_seqs
                     beam_attns = next_attns
 
@@ -294,9 +431,9 @@ def beam_search_seq2seq(
 
 def _is_transformer_model(model: Any) -> bool:
     """Detect Transformer models cleanly via class check or encode/decode duck-typing."""
-    if isinstance(model, Transformer):
+    if _TRANSFORMER_CLS is not None and isinstance(model, _TRANSFORMER_CLS):
         return True
-    if isinstance(model, Seq2SeqLSTM):
+    if _SEQ2SEQ_CLS is not None and isinstance(model, _SEQ2SEQ_CLS):
         return False
     return callable(getattr(model, "encode", None)) and callable(
         getattr(model, "decode", None)
@@ -347,10 +484,18 @@ def greedy_decode_transformer(
     src_lengths: torch.Tensor | None = None,
     max_len: int = DEFAULT_MAX_SEQ_LEN,
     length_penalty: float = 0.0,
+    *,
+    suppress_unk: bool = False,
+    unk_id: int | None = None,
 ) -> DecodeResult:
     """Autoregressively decode a Transformer batch with Greedy Search."""
     _validate_transformer_decode_args(model, max_len=max_len, length_penalty=length_penalty)
-    resolved_src_lengths = _resolve_src_lengths(src_ids, src_lengths, pad_id=model.pad_id)
+    resolved_pad_id, resolved_bos_id, resolved_eos_id, resolved_unk_id = _resolve_special_ids(
+        model, unk_id=unk_id
+    )
+    resolved_src_lengths = _resolve_src_lengths(
+        src_ids, src_lengths, pad_id=resolved_pad_id
+    )
 
     was_training = model.training
     model.eval()
@@ -361,7 +506,7 @@ def greedy_decode_transformer(
             enc_output, src_mask = model.encode(src_ids)
 
             generated = torch.full(
-                (batch_size, 1), model.bos_id, dtype=torch.long, device=device
+                (batch_size, 1), resolved_bos_id, dtype=torch.long, device=device
             )
             finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
             cum_log_probs = torch.zeros(batch_size, dtype=torch.float32, device=device)
@@ -375,7 +520,11 @@ def greedy_decode_transformer(
                 )
                 logits_t = logits[:, -1, :].float()
                 masked_logits = _mask_invalid_decode_logits(
-                    logits_t, model.pad_id, model.bos_id
+                    logits_t,
+                    resolved_pad_id,
+                    resolved_bos_id,
+                    unk_id=resolved_unk_id,
+                    suppress_unk=suppress_unk,
                 )
                 log_probs = torch.log_softmax(masked_logits, dim=-1)
                 top_logp, raw_next = log_probs.max(dim=-1)
@@ -384,12 +533,12 @@ def greedy_decode_transformer(
                 cum_log_probs = cum_log_probs + torch.where(
                     finished, torch.zeros_like(top_logp), top_logp
                 )
-                next_token = raw_next.masked_fill(finished, model.pad_id)
+                next_token = raw_next.masked_fill(finished, resolved_pad_id)
                 step_tokens.append(next_token)
                 if cross_attn is not None:
                     step_attns.append(cross_attn[:, :, -1, :].float().mean(dim=1))
 
-                finished = finished | (next_token == model.eos_id)
+                finished = finished | (next_token == resolved_eos_id)
                 if finished.all():
                     break
                 # Avoid calling model.decode with T = max_len + 1 on step = max_len - 1
@@ -402,8 +551,8 @@ def greedy_decode_transformer(
 
             for i in range(batch_size):
                 raw_seq = [int(t[i].item()) for t in step_tokens]
-                if model.eos_id in raw_seq:
-                    l_gen = raw_seq.index(model.eos_id) + 1
+                if resolved_eos_id in raw_seq:
+                    l_gen = raw_seq.index(resolved_eos_id) + 1
                 else:
                     l_gen = len(raw_seq)
 
@@ -435,12 +584,20 @@ def beam_search_transformer(
     beam_size: int = DEFAULT_BEAM_SIZE,
     length_penalty: float = DEFAULT_LENGTH_PENALTY,
     max_len: int = DEFAULT_MAX_SEQ_LEN,
+    *,
+    suppress_unk: bool = False,
+    unk_id: int | None = None,
 ) -> DecodeResult:
     """Decode a Transformer batch using batched Encoder + per-sentence Beam Search."""
     _validate_transformer_decode_args(
         model, max_len=max_len, length_penalty=length_penalty, beam_size=beam_size
     )
-    resolved_src_lengths = _resolve_src_lengths(src_ids, src_lengths, pad_id=model.pad_id)
+    resolved_pad_id, resolved_bos_id, resolved_eos_id, resolved_unk_id = _resolve_special_ids(
+        model, unk_id=unk_id
+    )
+    resolved_src_lengths = _resolve_src_lengths(
+        src_ids, src_lengths, pad_id=resolved_pad_id
+    )
 
     was_training = model.training
     model.eval()
@@ -461,7 +618,7 @@ def beam_search_transformer(
                 src_mask_i = src_mask[i : i + 1, :, :, :s_len_i]
 
                 beam_tokens = torch.tensor(
-                    [[model.bos_id]], dtype=torch.long, device=device
+                    [[resolved_bos_id]], dtype=torch.long, device=device
                 )
                 beam_scores = torch.zeros(1, dtype=torch.float32, device=device)
                 beam_seqs: list[list[int]] = [[]]
@@ -487,7 +644,11 @@ def beam_search_transformer(
 
                     logits_t = logits[:, -1, :].float()
                     masked_logits = _mask_invalid_decode_logits(
-                        logits_t, model.pad_id, model.bos_id
+                        logits_t,
+                        resolved_pad_id,
+                        resolved_bos_id,
+                        unk_id=resolved_unk_id,
+                        suppress_unk=suppress_unk,
                     )
                     log_probs = torch.log_softmax(masked_logits, dim=-1)
                     vocab_size = log_probs.size(-1)
@@ -516,7 +677,7 @@ def beam_search_transformer(
                             else []
                         )
 
-                        if tok_id == model.eos_id:
+                        if tok_id == resolved_eos_id:
                             norm_score = score_val / _length_penalty_denom(
                                 len(seq), length_penalty
                             )
@@ -594,6 +755,7 @@ def translate_dataloader(
     decode_fn: Callable[..., DecodeResult] | None = None,
     tokenize: str = DEFAULT_TOKENIZE,
     max_batches: int | None = None,
+    suppress_unk: bool = False,
 ) -> dict[str, Any]:
     """Translate an entire DataLoader and evaluate SacreBLEU against untouched gold references."""
     if references is None:
@@ -620,6 +782,11 @@ def translate_dataloader(
     else:
         target_device = torch.device(device)
 
+    tok_pad = getattr(tgt_tokenizer, "pad_id", PAD_ID)
+    tok_bos = getattr(tgt_tokenizer, "bos_id", BOS_ID)
+    tok_eos = getattr(tgt_tokenizer, "eos_id", EOS_ID)
+    tok_unk = getattr(tgt_tokenizer, "unk_id", UNK_ID)
+
     use_transformer = _is_transformer_model(model)
     was_training = model.training
     model.eval()
@@ -637,7 +804,12 @@ def translate_dataloader(
                 elif use_transformer:
                     if norm_strategy == "greedy":
                         result = greedy_decode_transformer(
-                            model, src_ids, src_lengths, max_len=max_len
+                            model,
+                            src_ids,
+                            src_lengths,
+                            max_len=max_len,
+                            suppress_unk=suppress_unk,
+                            unk_id=tok_unk,
                         )
                     else:
                         result = beam_search_transformer(
@@ -647,10 +819,20 @@ def translate_dataloader(
                             beam_size=beam_size,
                             length_penalty=length_penalty,
                             max_len=max_len,
+                            suppress_unk=suppress_unk,
+                            unk_id=tok_unk,
                         )
                 elif norm_strategy == "greedy":
                     result = greedy_decode_seq2seq(
-                        model, src_ids, src_lengths, max_len=max_len
+                        model,
+                        src_ids,
+                        src_lengths,
+                        max_len=max_len,
+                        suppress_unk=suppress_unk,
+                        pad_id=tok_pad,
+                        bos_id=tok_bos,
+                        eos_id=tok_eos,
+                        unk_id=tok_unk,
                     )
                 else:
                     result = beam_search_seq2seq(
@@ -660,6 +842,11 @@ def translate_dataloader(
                         beam_size=beam_size,
                         length_penalty=length_penalty,
                         max_len=max_len,
+                        suppress_unk=suppress_unk,
+                        pad_id=tok_pad,
+                        bos_id=tok_bos,
+                        eos_id=tok_eos,
+                        unk_id=tok_unk,
                     )
 
                 for seq_ids in result.token_ids:
@@ -684,4 +871,5 @@ def translate_dataloader(
         "references": gold_refs,
         "num_sentences": num_sentences,
         "strategy": "custom" if decode_fn is not None else norm_strategy,
+        "suppress_unk": suppress_unk,
     }

@@ -220,6 +220,30 @@ class TestTransformerTrainPipeline(unittest.TestCase):
             build_optimizer_from_config(model, {"betas": [0.9]})
         with self.assertRaises(ValueError):
             build_optimizer_from_config(model, {"betas": "0.9"})
+        with self.assertRaises(ValueError):
+            build_optimizer_from_config(model, {"optimizer_type": "sgd"})
+
+    def test_optimizer_adamw_and_model_type_alias(self) -> None:
+        cfg = {
+            "model": {
+                "type": "seq2seq_lstm",
+                "src_vocab_size": 32,
+                "tgt_vocab_size": 32,
+                "embed_dim": 16,
+                "enc_hidden_dim": 16,
+                "dec_hidden_dim": 32,
+                "num_layers": 1,
+                "dropout": 0.0,
+            }
+        }
+        model = build_model_from_config(cfg)
+        self.assertEqual(cfg["model"]["type"], "seq2seq_lstm")
+        opt = build_optimizer_from_config(
+            model,
+            {"optimizer_type": "adamw", "lr": "1e-3", "weight_decay": "1e-4"},
+        )
+        self.assertIsInstance(opt, torch.optim.AdamW)
+        self.assertAlmostEqual(opt.param_groups[0]["weight_decay"], 1e-4, places=10)
 
 
 def main() -> int:

@@ -12,6 +12,7 @@ import torch.nn as nn
 from src.data.tokenizer import PAD_ID
 from src.training import (
     DEFAULT_MAX_PPL_LOSS,
+    MultiStepScheduler,
     NoamScheduler,
     PlateauScheduler,
     TranslationLoss,
@@ -178,6 +179,56 @@ class TestTrainingComponents(unittest.TestCase):
         sched2 = PlateauScheduler(opt2, factor=0.5, patience=1, min_lr=1e-5)
         sched2.load_state_dict(state)
         self.assertEqual(sched2.get_last_lr()[0], 5e-4)
+
+    def test_multistep_scheduler_plateau_max_noam_scale_and_none(self) -> None:
+        param = nn.Parameter(torch.randn(4, 4))
+        opt_ms = torch.optim.AdamW([param], lr=1e-3)
+        ms = build_scheduler(opt_ms, "multistep", milestones=[12, 16], gamma=0.5)
+        self.assertIsInstance(ms, MultiStepScheduler)
+        assert isinstance(ms, MultiStepScheduler)
+        self.assertEqual(ms.step_mode, "epoch")
+        self.assertFalse(ms.requires_metric)
+
+        epoch_lrs = []
+        for _ in range(20):
+            epoch_lrs.append(ms.get_last_lr()[0])
+            opt_ms.step()
+            ms.step()
+        self.assertEqual(epoch_lrs[:12], [1e-3] * 12)
+        self.assertEqual(epoch_lrs[12:16], [5e-4] * 4)
+        self.assertEqual(epoch_lrs[16:20], [2.5e-4] * 4)
+
+        ms_state = ms.state_dict()
+        opt_ms2 = torch.optim.AdamW([nn.Parameter(torch.randn(2, 2))], lr=1e-3)
+        ms2 = MultiStepScheduler(opt_ms2, milestones=[12, 16], gamma=0.5)
+        ms2.load_state_dict(ms_state)
+        self.assertAlmostEqual(ms2.get_last_lr()[0], 2.5e-4, places=12)
+
+        opt_max = torch.optim.Adam([nn.Parameter(torch.randn(2, 2))], lr=1e-3)
+        p_max = build_scheduler(
+            opt_max, "reduce_on_plateau", mode="max", factor=0.5, patience=1, min_lr=1e-5
+        )
+        self.assertIsInstance(p_max, PlateauScheduler)
+        assert isinstance(p_max, PlateauScheduler)
+        self.assertEqual(p_max.mode, "max")
+        p_max.step(20.0)
+        p_max.step(20.0)
+        p_max.step(20.0)
+        self.assertAlmostEqual(p_max.get_last_lr()[0], 5e-4, places=10)
+
+        opt_noam = torch.optim.Adam([nn.Parameter(torch.randn(2, 2))], lr=1e-3)
+        noam_scaled = build_scheduler(
+            opt_noam, "noam", d_model=256, warmup_steps=100, scale=2.0
+        )
+        self.assertIsInstance(noam_scaled, NoamScheduler)
+        assert isinstance(noam_scaled, NoamScheduler)
+        self.assertEqual(noam_scaled.factor, 2.0)
+        self.assertEqual(noam_scaled.scale, 2.0)
+        with self.assertRaises(ValueError):
+            NoamScheduler(opt_noam, d_model=256, warmup_steps=100, factor=1.0, scale=2.0)
+
+        self.assertIsNone(build_scheduler(opt_noam, "none"))
+        self.assertIsNone(build_scheduler(opt_noam, None))
 
 
 def main() -> int:

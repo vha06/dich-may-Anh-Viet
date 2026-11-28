@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 
 from src.data.dataset import TranslationDataset, create_dataloader
-from src.data.tokenizer import BOS_ID, EOS_ID, PAD_ID, load_tokenizer
+from src.data.tokenizer import BOS_ID, EOS_ID, PAD_ID, UNK_ID, load_tokenizer
 from src.evaluation import (
     DecodeResult,
     beam_search_seq2seq,
@@ -398,6 +398,141 @@ class TestDecoding(unittest.TestCase):
                 max_len=8,
             )
             self.assertEqual(len(res_cuda.token_ids), 3)
+
+    def test_hung_seq2seq_input_feeding_and_suppress_unk(self) -> None:
+        class _HungEnc(nn.Module):
+            def __init__(self, enc_dim: int = 4) -> None:
+                super().__init__()
+                self.enc_dim = enc_dim
+                self.seen_masks: list[torch.Tensor] = []
+
+            def forward(
+                self, src: torch.Tensor, src_mask: torch.Tensor | None = None
+            ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+                if src_mask is not None:
+                    self.seen_masks.append(src_mask.clone())
+                bsz, s_len = src.shape
+                enc_out = torch.ones(bsz, s_len, self.enc_dim, device=src.device)
+                h = torch.zeros(1, bsz, self.enc_dim, device=src.device)
+                c = torch.zeros(1, bsz, self.enc_dim, device=src.device)
+                return enc_out, (h, c)
+
+        class _HungDec(nn.Module):
+            def __init__(self, vocab_size: int = 12, hidden_dim: int = 4) -> None:
+                super().__init__()
+                self.vocab_size = vocab_size
+                self.hidden_dim = hidden_dim
+                self.input_feeding = True
+                self.seen_attn_hidden_is_none: list[bool] = []
+                self.seen_masks: list[torch.Tensor] = []
+
+            def forward(
+                self,
+                token: torch.Tensor,
+                hidden: torch.Tensor,
+                cell: torch.Tensor,
+                enc_outputs: torch.Tensor,
+                src_mask: torch.Tensor | None = None,
+                attn_hidden: torch.Tensor | None = None,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                bsz = token.size(0)
+                s_len = enc_outputs.size(1)
+                self.seen_attn_hidden_is_none.append(attn_hidden is None)
+                if src_mask is not None:
+                    self.seen_masks.append(src_mask.clone())
+
+                logits = torch.full((bsz, self.vocab_size), -20.0, device=token.device)
+                for b in range(bsz):
+                    prev_tok = int(token[b].item())
+                    if prev_tok == BOS_ID:
+                        logits[b, UNK_ID] = 5.0
+                        logits[b, 5] = 4.0
+                    elif prev_tok in (UNK_ID, 5):
+                        logits[b, EOS_ID] = 5.0
+                    else:
+                        logits[b, EOS_ID] = 5.0
+
+                next_h = hidden + 1.0
+                next_c = cell + 1.0
+                attn_w = torch.full((bsz, s_len), 1.0 / s_len, device=token.device)
+                next_attn_hidden = torch.arange(
+                    bsz, device=token.device, dtype=torch.float32
+                ).unsqueeze(1).expand(bsz, self.hidden_dim) + (
+                    0.0 if attn_hidden is None else 1.0
+                )
+                return logits, next_h, next_c, attn_w, next_attn_hidden
+
+        class _HungSeq2Seq(nn.Module):
+            # Intentionally omits pad_id/bos_id/eos_id/unk_id attrs to test fallback resolution
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = _HungEnc()
+                self.decoder = _HungDec()
+                self.dummy = nn.Parameter(torch.zeros(1))
+
+            def forward(self, src: torch.Tensor, tgt_input: torch.Tensor, src_mask=None, teacher_forcing_ratio=0.5):
+                return torch.zeros(src.size(0), tgt_input.size(1), 12)
+
+        hung_model = _HungSeq2Seq()
+        src_ids = torch.tensor([[5, 6, 7, PAD_ID], [8, 9, PAD_ID, PAD_ID]], dtype=torch.long)
+        src_lengths = torch.tensor([3, 2], dtype=torch.long)
+
+        # suppress_unk=False allows UNK_ID; beam=1 matches greedy
+        res_g_allow = greedy_decode_seq2seq(
+            hung_model, src_ids, src_lengths, max_len=5, suppress_unk=False
+        )
+        res_b1_allow = beam_search_seq2seq(
+            hung_model, src_ids, src_lengths, beam_size=1, length_penalty=0.0, max_len=5, suppress_unk=False
+        )
+        self.assertEqual(res_g_allow.token_ids, [[UNK_ID, EOS_ID], [UNK_ID, EOS_ID]])
+        self.assertEqual(res_b1_allow.token_ids, res_g_allow.token_ids)
+        # Encoder src_mask uses True = PAD convention
+        self.assertTrue(
+            torch.equal(
+                hung_model.encoder.seen_masks[0],
+                torch.tensor([[False, False, False, True], [False, False, True, True]]),
+            )
+        )
+        # Step 0 has attn_hidden=None, subsequent steps pass updated attn_hidden
+        self.assertTrue(hung_model.decoder.seen_attn_hidden_is_none[0])
+        self.assertFalse(hung_model.decoder.seen_attn_hidden_is_none[1])
+
+        # suppress_unk=True blocks UNK_ID and falls back to token 5; check beam=3 + attn_weights
+        res_g_block = greedy_decode_seq2seq(
+            hung_model, src_ids, src_lengths, max_len=5, suppress_unk=True
+        )
+        res_b3_block = beam_search_seq2seq(
+            hung_model, src_ids, src_lengths, beam_size=3, length_penalty=0.6, max_len=5, suppress_unk=True
+        )
+        self.assertEqual(res_g_block.token_ids, [[5, EOS_ID], [5, EOS_ID]])
+        self.assertEqual(res_b3_block.token_ids, [[5, EOS_ID], [5, EOS_ID]])
+        assert res_g_block.attn_weights is not None and res_b3_block.attn_weights is not None
+        self.assertEqual(tuple(res_g_block.attn_weights[0].shape), (2, 3))
+        self.assertEqual(tuple(res_b3_block.attn_weights[1].shape), (2, 2))
+
+        # Check suppress_unk=True/False on Hà's Seq2SeqLSTM too
+        torch.manual_seed(42)
+        ha_model = build_seq2seq_lstm(
+            src_vocab_size=32,
+            tgt_vocab_size=32,
+            embed_dim=16,
+            enc_hidden_dim=16,
+            num_layers=1,
+            dropout=0.0,
+            attention_method="general",
+        )
+        with torch.no_grad():
+            ha_model.decoder.fc_out.weight.zero_()
+            ha_model.decoder.fc_out.bias.fill_(-10.0)
+            ha_model.decoder.fc_out.bias[UNK_ID] = 100.0
+            ha_model.decoder.fc_out.bias[EOS_ID] = 5.0
+
+        res_ha_allow = greedy_decode_seq2seq(ha_model, src_ids, src_lengths, max_len=4, suppress_unk=False)
+        res_ha_block_g = greedy_decode_seq2seq(ha_model, src_ids, src_lengths, max_len=4, suppress_unk=True)
+        res_ha_block_b = beam_search_seq2seq(ha_model, src_ids, src_lengths, beam_size=2, max_len=4, suppress_unk=True)
+        self.assertIn(UNK_ID, res_ha_allow.token_ids[0])
+        self.assertNotIn(UNK_ID, res_ha_block_g.token_ids[0])
+        self.assertNotIn(UNK_ID, res_ha_block_b.token_ids[0])
 
 
 def main() -> int:
