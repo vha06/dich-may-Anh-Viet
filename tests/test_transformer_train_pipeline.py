@@ -72,6 +72,7 @@ class TestTransformerTrainPipeline(unittest.TestCase):
         tmp_dir: Path,
         save_best_by: str = "val_bleu",
         early_stopping_patience: int = 5,
+        grad_accum_steps: int = 1,
     ) -> tuple[Trainer, Path, Path]:
         val_en = Path("data/processed/val.en")
         val_vi = Path("data/processed/val.vi")
@@ -142,6 +143,7 @@ class TestTransformerTrainPipeline(unittest.TestCase):
             output_dir=out_dir,
             use_amp=True,
             grad_clip=1.0,
+            grad_accum_steps=grad_accum_steps,
             teacher_forcing_ratio=1.0,
             save_best_by=save_best_by,
             early_stopping_patience=early_stopping_patience,
@@ -244,6 +246,70 @@ class TestTransformerTrainPipeline(unittest.TestCase):
         )
         self.assertIsInstance(opt, torch.optim.AdamW)
         self.assertAlmostEqual(opt.param_groups[0]["weight_decay"], 1e-4, places=10)
+
+    def test_transformer_preln_yaml_and_grad_accum_4_scheduler_sync(self) -> None:
+        cfg_path = Path("configs/transformer_small_preln.yaml")
+        self.assertTrue(cfg_path.exists(), "Thieu configs/transformer_small_preln.yaml")
+        cfg = load_config(cfg_path)
+
+        model = build_model_from_config(cfg)
+        self.assertIsInstance(model, Transformer)
+        assert isinstance(model, Transformer)
+        self.assertEqual(cfg["model"]["arch"], "transformer")
+        self.assertTrue(model.norm_first)
+        self.assertTrue(model.tie_output_projection)
+        self.assertEqual(model.parameter_breakdown()["total"], 11_477_824)
+
+        opt = build_optimizer_from_config(model, cfg["training"])
+        self.assertIsInstance(opt, torch.optim.AdamW)
+        self.assertEqual(opt.param_groups[0]["betas"], (0.9, 0.98))
+        self.assertAlmostEqual(opt.param_groups[0]["eps"], 1e-9, places=15)
+        self.assertAlmostEqual(opt.param_groups[0]["weight_decay"], 1e-4, places=10)
+        self.assertEqual(cfg["training"]["grad_accum_steps"], 4)
+
+        sched_params = dict(cfg["training"]["scheduler_params"])
+        scheduler = build_scheduler(
+            opt,
+            scheduler_type=str(cfg["training"]["scheduler_type"]),
+            **sched_params,
+        )
+        expected_step1000 = 0.4 * (256 ** (-0.5)) * (1000 ** (-0.5))
+        self.assertAlmostEqual(scheduler._compute_lr(1000), expected_step1000, places=6)
+        for _ in range(999):
+            scheduler.step()
+        self.assertAlmostEqual(float(opt.param_groups[0]["lr"]), expected_step1000, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            trainer, _, _ = self._build_small_transformer_trainer(tmp_dir, grad_accum_steps=4)
+
+            opt_calls = 0
+            sched_calls = 0
+            orig_opt_step = trainer.optimizer.step
+            orig_sched_step = trainer.scheduler.step
+
+            def wrapped_opt_step(*args, **kwargs):
+                nonlocal opt_calls
+                opt_calls += 1
+                return orig_opt_step(*args, **kwargs)
+
+            def wrapped_sched_step(*args, **kwargs):
+                nonlocal sched_calls
+                sched_calls += 1
+                return orig_sched_step(*args, **kwargs)
+
+            trainer.optimizer.step = wrapped_opt_step  # type: ignore[method-assign]
+            trainer.scheduler.step = wrapped_sched_step  # type: ignore[method-assign]
+
+            # 6 micro-batches with grad_accum_steps=4 -> 1 full window (4) + 1 tail window (2) = 2 updates
+            stats = trainer.train_one_epoch(epoch=1, max_batches=6)
+            self.assertEqual(opt_calls, 2)
+            self.assertEqual(sched_calls, 2)
+            self.assertEqual(trainer.global_step, 2)
+            self.assertGreater(stats["train_loss"], 5.0)
+
+            with self.assertRaises(ValueError):
+                self._build_small_transformer_trainer(tmp_dir, grad_accum_steps=0)
 
 
 def main() -> int:
