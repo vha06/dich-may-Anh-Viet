@@ -1,0 +1,61 @@
+# Ablation Study (Learning Rate): giảm lr từ 0.001 xuống 0.0005
+seed: 42
+
+data:
+  train_src: data/processed/train.en
+  train_tgt: data/processed/train.vi
+  val_src: data/processed/val.en
+  val_tgt: data/processed/val.vi
+  test_src: data/processed/test.en
+  test_tgt: data/processed/test.vi
+  src_tokenizer: data/tokenizer/bpe_en.json
+  tgt_tokenizer: data/tokenizer/bpe_vi.json
+  max_len: 128
+  batch_size: 32
+  num_workers: 2
+  use_bucketing: true
+  cache_tokenized: true
+
+model:
+  type: seq2seq_lstm
+  src_vocab_size: 8000
+  tgt_vocab_size: 8000
+  embed_dim: 512
+  hidden_dim: 512
+  num_layers: 2
+  bidirectional: true
+  input_feeding: true
+  residual: true
+  dropout: 0.3
+
+training:
+  epochs: 20
+  grad_accum_steps: 2
+  lr: 0.0005
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  label_smoothing: 0.1
+  teacher_forcing_ratio: 1.0
+  min_teacher_forcing_ratio: 0.8
+  amp: true
+  early_stopping_patience: 5
+  scheduler:
+    type: multistep
+    milestones: [12, 16]
+    gamma: 0.5
+
+decoding:
+  val_method: beam
+  test_method: beam
+  beam_size: 5
+  length_penalty: 1.0
+  max_len: 128
+
+logging:
+  checkpoint_dir: checkpoints
+  checkpoint_name: ablation_lstm_lr5e4_best.pt
+  log_dir: runs/ablation_lstm_lr5e4
+  use_wandb: true
+  wandb_entity: nikoteen-iai-uet
+  wandb_project: dich-may-Anh-Viet
+  wandb_run_name: hung_ablation_lstm_lr5e4
