@@ -1,0 +1,73 @@
+experiment:
+  name: ha_transformer_small_preln
+  seed: 42
+  output_dir: outputs/transformer_small_preln
+  checkpoint_dir: checkpoints/transformer_small_preln
+
+data:
+  processed_dir: data/processed
+  tokenizer_dir: data/tokenizer
+  tokenizer_type: bpe
+  max_len: 128
+  batch_size: 64
+  num_workers: 0
+  use_bucketing: true
+
+model:
+  arch: transformer
+  src_vocab_size: 8000
+  tgt_vocab_size: 8000
+  d_model: 256
+  num_heads: 4
+  num_layers: 4
+  d_ff: 1024
+  dropout: 0.2
+  max_len: 512
+  activation: relu
+  norm_first: true
+  bias: true
+  tie_output_projection: true
+
+training:
+  epochs: 30
+  optimizer_type: adamw
+  lr: 0.0005
+  betas: [0.9, 0.98]
+  eps: 1.0e-9
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  grad_accum_steps: 4
+  label_smoothing: 0.1
+  teacher_forcing_ratio: 1.0
+  scheduler_type: noam
+  scheduler_params:
+    d_model: 256
+    warmup_steps: 1000
+    factor: 0.4
+  early_stopping_patience: 6
+  save_best_by: val_bleu
+  use_amp: true
+  amp_dtype: auto
+  eval_decode_strategy: greedy
+  eval_beam_size: 4
+  eval_length_penalty: 0.6
+  test_beam_size: 4
+  test_length_penalty: 0.6
+
+wandb:
+  enabled: true
+  entity: nikoteen-iai-uet
+  project: dich-may-Anh-Viet
+  group: phase3-transformer-small
+  tags:
+    - ha
+    - transformer
+    - small
+    - pre-ln
+    - tied
+    - noam
+    - adamw
+    - grad-accum-4
+    - label-smoothing
+    - unified-data
+    - bucketing

@@ -1,4 +1,5 @@
-"""Điểm chạy huấn luyện mô hình dịch máy: python scripts/train.py --config configs/baseline_lstm.yaml"""
+"""CLI training entry point for NMT models configured via YAML."""
+
 from __future__ import annotations
 
 import argparse
@@ -8,267 +9,337 @@ import sys
 from pathlib import Path
 from typing import Any
 
-os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "0")
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
+import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
 import yaml
 
-ROOT_DIR = Path(__file__).resolve().parents[1]
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
-
 from src.data.dataset import build_dataloaders
-from src.data.tokenizer import BaseTokenizer, load_tokenizer
-from src.evaluation.metrics import compute_corpus_bleu
-from src.models.seq2seq_lstm import Seq2SeqLSTM
-from src.training.trainer import Trainer
+from src.data.tokenizer import PAD_ID, load_tokenizer
+from src.training import Trainer, build_loss_pair, build_scheduler
+
+
+def load_config(config_path: str | Path) -> dict[str, Any]:
+    """Load experiment YAML configuration."""
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Khong tim thay file cau hinh: {path}")
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"File YAML khong hop le: {path}")
+    return cfg
 
 
 def set_seed(seed: int) -> None:
+    """Set reproducible random seeds across Python, NumPy, and PyTorch."""
     random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
-@torch.no_grad()
-def _beam_decode_batch(
-    model: Seq2SeqLSTM,
-    src: torch.Tensor,
-    src_mask: torch.Tensor,
-    sos_id: int,
-    eos_id: int,
-    pad_id: int,
-    unk_id: int,
-    max_len: int,
-    beam_size: int = 5,
-    length_penalty: float = 0.9,
-) -> list[list[int]]:
-    """Giải mã Beam Search song song theo batch [B * K] có phạt độ dài (GNMT length penalty)."""
-    device = src.device
-    batch_size = src.size(0)
-    vocab_size = model.tgt_vocab_size
-
-    enc_outputs, (h, c) = model.encoder(src, src_mask)
-    if beam_size <= 1:
-        token = torch.full((batch_size,), sos_id, dtype=torch.long, device=device)
-        finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
-        attn_hidden: torch.Tensor | None = None
-        steps: list[torch.Tensor] = []
-        for _ in range(max_len):
-            logits, h, c, _, attn_hidden = model.decoder(
-                token, h, c, enc_outputs, src_mask, attn_hidden
-            )
-            logits[:, pad_id] = -1e9
-            logits[:, unk_id] = -1e9
-            token = logits.argmax(dim=-1)
-            steps.append(token)
-            finished |= token == eos_id
-            if bool(finished.all()):
-                break
-        return torch.stack(steps, dim=1).tolist() if steps else [[] for _ in range(batch_size)]
-
-    enc_bk = enc_outputs.repeat_interleave(beam_size, dim=0)
-    mask_bk = src_mask.repeat_interleave(beam_size, dim=0)
-    h = h.repeat_interleave(beam_size, dim=1)
-    c = c.repeat_interleave(beam_size, dim=1)
-    attn_hidden = None
-
-    seqs = torch.full((batch_size, beam_size, 1), sos_id, dtype=torch.long, device=device)
-    scores = torch.full((batch_size, beam_size), -1e9, device=device)
-    scores[:, 0] = 0.0
-    finished = torch.zeros((batch_size, beam_size), dtype=torch.bool, device=device)
-    lengths = torch.zeros((batch_size, beam_size), dtype=torch.long, device=device)
-    batch_offsets = torch.arange(batch_size, device=device).unsqueeze(1) * beam_size
-
-    for _ in range(max_len):
-        last_tokens = seqs[:, :, -1].reshape(batch_size * beam_size)
-        logits, h, c, _, attn_hidden = model.decoder(
-            last_tokens, h, c, enc_bk, mask_bk, attn_hidden
-        )
-        logits[:, pad_id] = -1e9
-        logits[:, unk_id] = -1e9
-        log_probs = torch.log_softmax(logits, dim=-1).view(batch_size, beam_size, vocab_size)
-
-        if bool(finished.any()):
-            log_probs = log_probs.masked_fill(finished.unsqueeze(-1), -1e9)
-            log_probs[:, :, pad_id] = torch.where(finished, 0.0, log_probs[:, :, pad_id])
-
-        cand_scores = scores.unsqueeze(-1) + log_probs
-        cand_lengths = lengths + (~finished).long()
-        lp = (((5.0 + cand_lengths.float()) / 6.0) ** length_penalty).unsqueeze(-1)
-        penalized = (cand_scores / lp).view(batch_size, beam_size * vocab_size)
-
-        _, top_idx = penalized.topk(beam_size, dim=-1)
-        beam_idx = top_idx // vocab_size
-        token_idx = top_idx % vocab_size
-
-        scores = cand_scores.view(batch_size, beam_size * vocab_size).gather(1, top_idx)
-        seqs = torch.cat(
-            [
-                seqs.gather(1, beam_idx.unsqueeze(-1).expand(-1, -1, seqs.size(2))),
-                token_idx.unsqueeze(-1),
-            ],
-            dim=-1,
-        )
-        finished = finished.gather(1, beam_idx) | (token_idx == eos_id)
-        lengths = cand_lengths.gather(1, beam_idx)
-
-        flat_idx = (batch_offsets + beam_idx).reshape(-1)
-        h = h.index_select(1, flat_idx)
-        c = c.index_select(1, flat_idx)
-        attn_hidden = attn_hidden.index_select(0, flat_idx)
-
-        if bool(finished.all()):
-            break
-
-    return seqs[:, 0, 1:].tolist()
+def resolve_device(device_arg: str = "auto") -> torch.device:
+    """Resolve target compute device ('auto', 'cpu', 'cuda')."""
+    kind = device_arg.strip().lower()
+    if kind == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if kind in ("cpu", "cuda"):
+        if kind == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("Yeu cau CUDA nhung PyTorch hien tai khong nhan GPU.")
+        return torch.device(kind)
+    return torch.device(device_arg)
 
 
-@torch.no_grad()
-def evaluate_val_bleu(
+def build_model_from_config(cfg: dict[str, Any]) -> nn.Module:
+    """Instantiate an NMT architecture from the `model` block of a YAML config."""
+    model_cfg = dict(cfg["model"])
+    raw_arch = model_cfg.pop("arch", None)
+    if raw_arch is None:
+        raw_arch = model_cfg.pop("type", "seq2seq_lstm")
+    else:
+        model_cfg.pop("type", None)
+    arch = str(raw_arch).strip().lower()
+
+    if arch == "seq2seq_lstm":
+        import src.models.seq2seq_lstm as seq2seq_pkg
+
+        if hasattr(seq2seq_pkg, "build_seq2seq_lstm"):
+            return seq2seq_pkg.build_seq2seq_lstm(**model_cfg)
+        model_cfg.setdefault("pad_id", PAD_ID)
+        return seq2seq_pkg.Seq2SeqLSTM(**model_cfg)
+
+    if arch == "transformer":
+        try:
+            from src.models.transformer import build_transformer
+        except ImportError as exc:
+            raise ImportError(
+                "Chua co package `src.models.transformer` tren nhanh hien tai "
+                "(hay merge Mang 3 truoc khi chay model.arch='transformer')."
+            ) from exc
+        return build_transformer(**model_cfg)
+
+    raise ValueError(f"Khong ho tro kien truc model.arch={arch!r}")
+
+
+def build_optimizer_from_config(
     model: nn.Module,
-    val_loader: DataLoader[Any],
-    val_refs: list[str],
-    tgt_tokenizer: BaseTokenizer,
-    max_len: int,
-    device: torch.device,
-    beam_size: int = 4,
-    length_penalty: float = 0.6,
-) -> dict[str, Any]:
-    """Giải mã Beam Search (hoặc Greedy nếu beam_size=1) theo batch trên tập val và tính SacreBLEU."""
-    model.eval()
-    hyps: list[str] = []
-    sos_id = tgt_tokenizer.sos_id
-    eos_id = tgt_tokenizer.eos_id
-    pad_id = tgt_tokenizer.pad_id
-    unk_id = tgt_tokenizer.unk_id
+    train_cfg: dict[str, Any],
+) -> torch.optim.Optimizer:
+    """Build Adam or AdamW optimizer with explicit float casting safe for PyYAML values."""
+    opt_type = str(train_cfg.get("optimizer_type", "adam")).strip().lower()
+    lr = float(train_cfg.get("lr", 1e-3))
+    weight_decay = float(train_cfg.get("weight_decay", 0.0))
+    eps = float(train_cfg.get("eps", 1e-8))
+    raw_betas = train_cfg.get("betas", (0.9, 0.999))
+    if isinstance(raw_betas, (str, bytes)) or not hasattr(raw_betas, "__len__") or len(raw_betas) != 2:
+        raise ValueError(f"training.betas phai gom dung 2 phan tu, nhan {raw_betas!r}")
+    betas = (float(raw_betas[0]), float(raw_betas[1]))
 
-    for batch in val_loader:
-        if isinstance(batch, dict):
-            src = batch["src_ids"].to(device, non_blocking=True)
-            src_mask = src == pad_id
-        else:
-            src = batch[0].to(device, non_blocking=True)
-            src_mask = batch[3].to(device, non_blocking=True) if len(batch) >= 4 else (src == pad_id)
-
-        if isinstance(model, Seq2SeqLSTM):
-            preds = _beam_decode_batch(
-                model,
-                src,
-                src_mask,
-                sos_id=sos_id,
-                eos_id=eos_id,
-                pad_id=pad_id,
-                unk_id=unk_id,
-                max_len=max_len,
-                beam_size=beam_size,
-                length_penalty=length_penalty,
-            )
-        else:
-            raise ValueError(f"Chưa hỗ trợ giải mã cho kiểu mô hình: {type(model).__name__}")
-
-        for seq in preds:
-            if eos_id in seq:
-                seq = seq[: seq.index(eos_id)]
-            hyps.append(tgt_tokenizer.decode(seq, skip_special_tokens=True))
-
-    return compute_corpus_bleu(hyps, val_refs)
+    if opt_type == "adam":
+        return torch.optim.Adam(
+            model.parameters(),
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+        )
+    if opt_type == "adamw":
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+        )
+    raise ValueError(
+        f"Khong ho tro optimizer_type={opt_type!r}; chi ho tro 'adam' hoac 'adamw'."
+    )
 
 
-def build_model(model_cfg: dict[str, Any], pad_id: int) -> nn.Module:
-    cfg = dict(model_cfg)
-    model_type = cfg.pop("type", "seq2seq_lstm")
-    if model_type == "seq2seq_lstm":
-        return Seq2SeqLSTM(**cfg, pad_id=pad_id)
-    raise ValueError(f"Kiểu mô hình không hợp lệ: '{model_type}'")
+def _init_wandb_run(
+    cfg: dict[str, Any],
+    disable_wandb: bool,
+    resume_path: str | None,
+) -> Any:
+    wandb_cfg = cfg.get("wandb", {})
+    if disable_wandb or not wandb_cfg.get("enabled", False):
+        return None
+    if os.environ.get("WANDB_MODE", "").lower() == "disabled":
+        return None
+
+    try:
+        import wandb
+    except ImportError as exc:
+        raise ImportError(
+            "Da bat wandb trong config nhung moi truong chua cai `wandb`. "
+            "Chay `pip install wandb` hoac them co `--no-wandb` khi test nhanh."
+        ) from exc
+
+    exp_cfg = cfg.get("experiment", {})
+    return wandb.init(
+        entity=wandb_cfg.get("entity"),
+        project=wandb_cfg.get("project", "dich-may-Anh-Viet"),
+        group=wandb_cfg.get("group"),
+        name=exp_cfg.get("name"),
+        tags=wandb_cfg.get("tags"),
+        config=cfg,
+        resume="allow" if resume_path is not None else None,
+    )
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Huấn luyện mô hình dịch máy Anh-Việt")
+    parser = argparse.ArgumentParser(
+        description="Huan luyen mo hinh Dich may Anh-Viet tu file cau hinh YAML"
+    )
     parser.add_argument(
         "--config",
         type=Path,
         default=Path("configs/baseline_lstm.yaml"),
-        help="Đường dẫn tới file cấu hình YAML",
+        help="Duong dan file YAML cau hinh (mac dinh: configs/baseline_lstm.yaml)",
     )
-    parser.add_argument("--epochs", type=int, default=None, help="Ghi đè số epochs")
-    parser.add_argument("--no-wandb", action="store_true", help="Tắt ghi log lên Weights & Biases")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Duong dan checkpoint (last_model.pt) de tiep tuc huan luyen",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        help="Ghi de tong so epoch trong config",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Ghi de batch_size trong config",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Thiet bi tinh toan: auto | cpu | cuda (mac dinh: auto)",
+    )
+    parser.add_argument(
+        "--no-wandb",
+        action="store_true",
+        help="Tat ghi log Weights & Biases cho lan chay nay",
+    )
+    parser.add_argument(
+        "--run-name",
+        type=str,
+        default=None,
+        help="Ghi de ten Run hien thi tren W&B (vi du: ha_seq2seq_lstm_v1)",
+    )
+    parser.add_argument(
+        "--wandb-group",
+        type=str,
+        default=None,
+        help="Ghi de nhom thu nghiem W&B group (vi du: phase2-baseline-lstm)",
+    )
+    parser.add_argument(
+        "--max-train-batches",
+        type=int,
+        default=None,
+        help="Gioi han so batch train moi epoch (dung de chay smoke test nhanh)",
+    )
+    parser.add_argument(
+        "--max-val-batches",
+        type=int,
+        default=None,
+        help="Gioi han so batch val moi epoch (dung de chay smoke test nhanh)",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     args = parse_args()
-    with args.config.open("r", encoding="utf-8") as f:
-        config: dict[str, Any] = yaml.safe_load(f)
+    cfg = load_config(args.config)
+    exp_cfg = cfg["experiment"]
+    data_cfg = cfg["data"]
+    train_cfg = cfg["training"]
 
     if args.epochs is not None:
-        config.setdefault("training", {})["epochs"] = args.epochs
-    if args.no_wandb:
-        config.setdefault("logging", {})["use_wandb"] = False
+        train_cfg["epochs"] = args.epochs
+    if args.batch_size is not None:
+        data_cfg["batch_size"] = args.batch_size
+    if args.run_name is not None:
+        exp_cfg["name"] = args.run_name
+    if args.wandb_group is not None:
+        cfg.setdefault("wandb", {})["group"] = args.wandb_group
 
-    set_seed(int(config.get("seed", 42)))
+    set_seed(int(exp_cfg.get("seed", 42)))
+    device = resolve_device(args.device)
 
-    data_cfg = config["data"]
-    src_tok = load_tokenizer(data_cfg["src_tokenizer"])
-    tgt_tok = load_tokenizer(data_cfg["tgt_tokenizer"])
+    tokenizer_dir = Path(data_cfg["tokenizer_dir"])
+    tok_type = str(data_cfg.get("tokenizer_type", "bpe"))
+    src_tok = load_tokenizer(tokenizer_dir / f"{tok_type}_en.json", tokenizer_type=tok_type)
+    tgt_tok = load_tokenizer(tokenizer_dir / f"{tok_type}_vi.json", tokenizer_type=tok_type)
 
-    processed_dir = data_cfg.get("processed_dir", Path(data_cfg["train_src"]).parent)
+    batch_size = int(data_cfg.get("batch_size", 64))
+    grad_accum_steps = int(train_cfg.get("grad_accum_steps", 1))
+    pin_memory = bool(data_cfg.get("pin_memory", device.type == "cuda"))
     loaders = build_dataloaders(
-        processed_dir=processed_dir,
+        processed_dir=data_cfg["processed_dir"],
         src_tokenizer=src_tok,
         tgt_tokenizer=tgt_tok,
-        batch_size=int(data_cfg.get("batch_size", 64)),
+        batch_size=batch_size,
         max_len=int(data_cfg.get("max_len", 128)),
-        use_bucketing=bool(data_cfg.get("use_bucketing", True)),
-        pre_tokenize=bool(data_cfg.get("cache_tokenized", True)),
-        num_workers=int(data_cfg.get("num_workers", 2)),
+        pre_tokenize=True,
+        num_workers=int(data_cfg.get("num_workers", 0)),
+        pin_memory=pin_memory,
+        use_bucketing=bool(data_cfg.get("use_bucketing", False)),
     )
-    train_loader = loaders["train"]
-    val_loader = loaders["val"]
-    with Path(data_cfg["val_tgt"]).open("r", encoding="utf-8") as f:
-        val_refs = [line.rstrip("\n") for line in f]
 
-    model = build_model(config["model"], pad_id=src_tok.pad_id)
-    num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    batch_size = int(data_cfg.get("batch_size", 64))
-    grad_accum = max(1, int(config.get("training", {}).get("grad_accum_steps", 1)))
-    dec_cfg = config.get("decoding", {})
-    max_decode_len = int(dec_cfg.get("max_len", 160))
-    val_method = str(dec_cfg.get("val_method", "beam"))
-    val_beam_size = int(dec_cfg.get("beam_size", 4)) if val_method == "beam" else 1
-    length_penalty = float(dec_cfg.get("length_penalty", 0.6))
+    model = build_model_from_config(cfg)
+    total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    print(
-        f"Mô hình: {config['model'].get('type')} | Tham số: {num_params:,} | "
-        f"Thiết bị: {device} | Batch: {batch_size}x{grad_accum}={batch_size * grad_accum} | "
-        f"Train batches: {len(train_loader)} | Val batches: {len(val_loader)} | "
-        f"Val decode: {val_method} (beam={val_beam_size}, lp={length_penalty})"
+    optimizer = build_optimizer_from_config(model, train_cfg)
+    sched_params = dict(train_cfg.get("scheduler_params", {}))
+    raw_sched_type = train_cfg.get("scheduler_type", "plateau")
+    scheduler = build_scheduler(
+        optimizer,
+        scheduler_type=(
+            None if raw_sched_type is None else str(raw_sched_type)
+        ),
+        **sched_params,
     )
+    train_loss_fn, eval_loss_fn = build_loss_pair(
+        pad_id=PAD_ID,
+        train_label_smoothing=float(train_cfg.get("label_smoothing", 0.0)),
+    )
+
+    wandb_run = _init_wandb_run(
+        cfg=cfg,
+        disable_wandb=args.no_wandb,
+        resume_path=str(args.resume) if args.resume is not None else None,
+    )
+
+    raw_min_tf = train_cfg.get("min_teacher_forcing_ratio")
+    min_tf_ratio = None if raw_min_tf is None else float(raw_min_tf)
 
     trainer = Trainer(
         model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        config=config,
-        pad_id=tgt_tok.pad_id,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        train_loss_fn=train_loss_fn,
+        eval_loss_fn=eval_loss_fn,
+        train_loader=loaders["train"],
+        val_loader=loaders["val"],
+        tgt_tokenizer=tgt_tok,
+        config=cfg,
         device=device,
-        eval_bleu_fn=lambda m: evaluate_val_bleu(
-            m,
-            val_loader,
-            val_refs,
-            tgt_tok,
-            max_decode_len,
-            device,
-            beam_size=val_beam_size,
-            length_penalty=length_penalty,
-        ),
+        checkpoint_dir=exp_cfg.get("checkpoint_dir", f"checkpoints/{exp_cfg['name']}"),
+        output_dir=exp_cfg.get("output_dir", f"outputs/{exp_cfg['name']}"),
+        use_amp=bool(train_cfg.get("use_amp", True)),
+        amp_dtype=str(train_cfg.get("amp_dtype", "auto")),
+        grad_clip=float(train_cfg.get("grad_clip", 1.0)),
+        grad_accum_steps=grad_accum_steps,
+        teacher_forcing_ratio=float(train_cfg.get("teacher_forcing_ratio", 1.0)),
+        min_teacher_forcing_ratio=min_tf_ratio,
+        save_best_by=str(train_cfg.get("save_best_by", "val_bleu")),
+        early_stopping_patience=int(train_cfg.get("early_stopping_patience", 5)),
+        eval_decode_strategy=str(train_cfg.get("eval_decode_strategy", "greedy")),
+        eval_beam_size=int(train_cfg.get("eval_beam_size", 4)),
+        eval_length_penalty=float(train_cfg.get("eval_length_penalty", 0.6)),
+        max_decode_len=int(data_cfg.get("max_len", 128)),
+        wandb_run=wandb_run,
     )
-    trainer.fit()
+
+    if args.resume is not None:
+        resumed_epoch = trainer.load_checkpoint(args.resume)
+        print(
+            f"Da khoi phuc checkpoint {args.resume} -> tiep tuc tu Epoch {resumed_epoch} "
+            f"(best_{trainer.save_best_by}={trainer.best_metric:.4f} tai Epoch {trainer.best_epoch})"
+        )
+
+    print(
+        f"=== Huan luyen [{exp_cfg['name']}] | device={device} | "
+        f"amp={trainer.amp_enabled} ({trainer.amp_torch_dtype}) | "
+        f"batch={batch_size}x{grad_accum_steps}={batch_size * grad_accum_steps} | "
+        f"params={total_params:,} | wandb={'ON' if wandb_run else 'OFF'} ==="
+    )
+
+    try:
+        history = trainer.fit(
+            num_epochs=int(train_cfg["epochs"]),
+            max_train_batches=args.max_train_batches,
+            max_val_batches=args.max_val_batches,
+        )
+    finally:
+        if wandb_run is not None:
+            wandb_run.finish()
+
+    print(
+        f"\nHoan tat! Best Epoch={trainer.best_epoch} | "
+        f"Best {trainer.save_best_by}={trainer.best_metric:.4f} | "
+        f"Tong so epoch da chay={len(history)}"
+    )
     return 0
 
 

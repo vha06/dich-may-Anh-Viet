@@ -1,23 +1,20 @@
-# Cấu hình Baseline: Seq2Seq LSTM + Attention (IWSLT'15 En-Vi)
-seed: 42
+experiment:
+  name: hung_baseline_lstm
+  seed: 42
+  output_dir: outputs/baseline_lstm
+  checkpoint_dir: checkpoints/baseline_lstm
 
 data:
-  train_src: data/processed/train.en
-  train_tgt: data/processed/train.vi
-  val_src: data/processed/val.en
-  val_tgt: data/processed/val.vi
-  test_src: data/processed/test.en
-  test_tgt: data/processed/test.vi
-  src_tokenizer: data/tokenizer/bpe_en.json
-  tgt_tokenizer: data/tokenizer/bpe_vi.json
+  processed_dir: data/processed
+  tokenizer_dir: data/tokenizer
+  tokenizer_type: bpe
   max_len: 128
   batch_size: 32
-  num_workers: 2
-  use_bucketing: true       # chỉ áp dụng cho train; val/test luôn tắt để giữ thứ tự BLEU
-  cache_tokenized: true
+  num_workers: 0
+  use_bucketing: true
 
 model:
-  type: seq2seq_lstm
+  arch: seq2seq_lstm
   src_vocab_size: 8000
   tgt_vocab_size: 8000
   embed_dim: 512
@@ -31,31 +28,40 @@ model:
 training:
   epochs: 20
   grad_accum_steps: 2
+  optimizer_type: adamw
   lr: 0.001
   weight_decay: 1.0e-4
   grad_clip: 1.0
   label_smoothing: 0.1
   teacher_forcing_ratio: 1.0
   min_teacher_forcing_ratio: 0.8
-  amp: true                 
-  early_stopping_patience: 5
-  scheduler:
-    type: multistep
+  scheduler_type: multistep
+  scheduler_params:
     milestones: [12, 16]
     gamma: 0.5
+  early_stopping_patience: 5
+  save_best_by: val_bleu
+  use_amp: true
+  amp_dtype: auto
+  eval_decode_strategy: greedy
+  eval_beam_size: 4
+  eval_length_penalty: 0.6
+  test_beam_size: 4
+  test_length_penalty: 0.6
 
-decoding:
-  val_method: beam
-  test_method: beam
-  beam_size: 5
-  length_penalty: 1.0
-  max_len: 128
-
-logging:
-  checkpoint_dir: checkpoints
-  checkpoint_name: baseline_lstm_best.pt
-  log_dir: runs/baseline_lstm
-  use_wandb: true
-  wandb_entity: nikoteen-iai-uet
-  wandb_project: dich-may-Anh-Viet
-  wandb_run_name: hung_baseline_lstm
+wandb:
+  enabled: true
+  entity: nikoteen-iai-uet
+  project: dich-may-Anh-Viet
+  group: phase2-baseline-lstm
+  tags:
+    - hung
+    - baseline
+    - seq2seq
+    - lstm
+    - luong-general
+    - input-feeding
+    - residual
+    - weight-tying
+    - unified-data
+    - bucketing
