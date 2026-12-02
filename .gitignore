@@ -257,3 +257,8 @@ docs/transformer/*
 *.out
 *.synctex.gz
 *.toc
+
+# Local milestone plotting notebook & generated figure
+notebooks/03_milestone_training_curves.ipynb
+reports/week3_milestone/figures/training_curves.pdf
+
