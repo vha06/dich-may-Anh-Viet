@@ -1,6 +1,8 @@
 # Báo cáo Ablation Study & So sánh Log Huấn luyện — Seq2Seq BiLSTM + Attention (IWSLT'15 En–Vi)
 
-> Tài liệu tổng hợp kết quả thực nghiệm có kiểm soát (Ablation Study) và đối sánh chi tiết log huấn luyện qua 20 epoch giữa mô hình Baseline Seq2Seq BiLSTM + Luong Attention và 4 biến thể siêu tham số trên tập dữ liệu IWSLT'15 Anh–Việt.
+> Tài liệu tổng hợp kết quả thực nghiệm có kiểm soát (Ablation Study) cho mô hình Baseline Seq2Seq BiLSTM + Luong Attention và 4 biến thể siêu tham số trên bộ dữ liệu IWSLT'15 Anh–Việt, bao gồm:
+> 1. **Đánh giá chuẩn trên tập Test** (`tst2013`, 1,268 câu) bằng [`scripts/evaluate.py`](../../scripts/evaluate.py) (`beam_size = 4`, `length_penalty = 0.6`, Loss/PPL với `label_smoothing = 0.0`, SacreBLEU `tok:13a`).
+> 2. **Đối sánh chi tiết log huấn luyện & Validation** (`tst2012`, 1,553 câu) qua 20 epoch (`beam_size = 5`, `length_penalty = 1.0`, Loss/PPL với `label_smoothing = 0.1`).
 
 ---
 
@@ -9,57 +11,89 @@
 ### 1.1. Dữ liệu & Tiền xử lý
 - **Bộ dữ liệu**: IWSLT'15 En–Vi (`data/processed/`):
   - **Train**: `131,942` cặp câu (`train.en`, `train.vi`)
-  - **Validation**: `1,553` cặp câu (`val.en`, `val.vi`)
-  - **Test**: `1,268` cặp câu (`test.en`, `test.vi`)
-- **Tokenizer**: BPE riêng cho từng ngôn ngữ với `vocab_size = 8,000` (`data/tokenizer/bpe_en.json`, `data/tokenizer/bpe_vi.json`), `max_len = 128`, bật bucketing cho tập train (`use_bucketing: true`).
+  - **Validation (`tst2012`)**: `1,553` cặp câu (`val.en`, `val.vi`)
+  - **Test (`tst2013`)**: `1,268` cặp câu (`test.en`, `test.vi`, tổng `33,722` reference tokens theo SacreBLEU `13a`)
+- **Tokenizer**: BPE riêng cho từng ngôn ngữ với `vocab_size = 8,000` (`data/tokenizer/bpe_en.json`, `data/tokenizer/bpe_vi.json`), `max_len = 128`, bật bucketing khi train (`use_bucketing: true`).
 
-### 1.2. Kiến trúc & Siêu tham số Dùng chung
-- **Kiến trúc gốc** ([`configs/baseline_lstm.yaml`](../../configs/baseline_lstm.yaml)):
+### 1.2. Kiến trúc, Quy trình Huấn luyện & Hệ quy chiếu Đánh giá
+- **Kiến trúc gốc**:
   - Encoder: 2-layer Bidirectional LSTM (`embed_dim = 512`, `hidden_dim = 512`)
-  - Decoder: 2-layer LSTM + Luong Attention + Input Feeding + Residual Connection (`dropout = 0.3`)
-- **Cấu hình huấn luyện**:
+  - Decoder: 2-layer LSTM + Luong Attention (`general`) + Input Feeding + Residual Connection (`dropout = 0.3`)
+- **Siêu tham số huấn luyện chung** (lưu nguyên vẹn trong `payload["config"]` của 5 checkpoint; lưu ý [`configs/baseline_lstm.yaml`](../../configs/baseline_lstm.yaml) trên nhánh `Hưng` đã được đồng bộ schema mới khi merge `origin/main`):
   - `seed = 42`, `epochs = 20`
   - `batch_size = 32` × `grad_accum_steps = 2` (effective batch size = `64`, `2,062` steps/epoch, tổng `41,240` steps)
   - Optimizer: AdamW (`lr = 0.001`, `weight_decay = 1e-4`), `grad_clip = 1.0`, `label_smoothing = 0.1`, AMP FP16
   - Scheduler: `MultiStepLR(milestones=[12, 16], gamma=0.5)`
   - Early Stopping: `patience = 5` (chọn checkpoint theo `val_bleu` cao nhất)
-  - Teacher Forcing: giảm tuyến tính từ `1.0` (Epoch 1) xuống `0.8` (Epoch 20) trong lúc train; khi `validate()` luôn dùng `TF = 1.0` và tắt Dropout ([`src/training/trainer.py`](../../src/training/trainer.py#L166-L178))
-  - Giải mã Validation: Beam Search (`beam_size = 5`, `length_penalty = 1.0`, `max_len = 128`)
-- **Phần cứng**: NVIDIA RTX A1000 Laptop GPU.
+  - Teacher Forcing: giảm tuyến tính từ `1.0` (Epoch 1) xuống `0.8` (Epoch 20) khi train; khi `validate()` luôn dùng `TF = 1.0` và tắt Dropout
+- **Hai chế độ đánh giá trong báo cáo**:
+  - **Validation trong lúc train**: Beam Search (`beam_size = 5`, `length_penalty = 1.0`), Loss/PPL tính theo `label_smoothing = 0.1` (được ghi lại trong `runs/*/metrics.jsonl`).
+  - **Test chuẩn sau khi merge pipeline chung**: Chạy [`scripts/evaluate.py`](../../scripts/evaluate.py) trên GPU (`cuda`), Beam Search (`beam_size = 4`, `length_penalty = 0.6`, `suppress_unk = False`), Loss/PPL tính không làm mượt nhãn (`ε = 0.0`), SacreBLEU signature `nrefs:1|case:mixed|eff:no|tok:13a|smooth:exp|version:2.6.0` (lưu tại `outputs/eval_test_*.json`).
 
 ### 1.3. Danh sách 5 Thử nghiệm (1 Baseline + 4 Ablation)
 
 Mỗi ablation chỉ thay đổi **đúng 1 nhóm siêu tham số** so với Baseline:
 
-| Thử nghiệm | Thay đổi so với Baseline | Số tham số (Enc / Dec) | File Config | Log JSONL |
+| Thử nghiệm | Thay đổi so với Baseline | Số tham số (Enc / Dec) | File Config | Checkpoint tốt nhất (Ep) |
 | :--- | :--- | :---: | :--- | :--- |
-| **Baseline** | `embed/hidden=512`, `dropout=0.3`, `lr=1e-3`, `TF: 1.0 → 0.8` | 26,313,536 (15.65M / 10.67M) | [`baseline_lstm.yaml`](../../configs/baseline_lstm.yaml) | `runs/baseline_lstm/metrics.jsonl` |
-| **LR = 5e-4** | `lr`: `0.001` → **`0.0005`** | 26,313,536 (15.65M / 10.67M) | [`lstm_lr5e4.yaml`](../../configs/ablation/lstm_lr5e4.yaml) | `runs/ablation_lstm_lr5e4/metrics.jsonl` |
-| **Dropout = 0.1** | `dropout`: `0.3` → **`0.1`** | 26,313,536 (15.65M / 10.67M) | [`lstm_dropout01.yaml`](../../configs/ablation/lstm_dropout01.yaml) | `runs/ablation_lstm_dropout01/metrics.jsonl` |
-| **Hidden = 256** | `embed_dim` & `hidden_dim`: `512` → **`256`** | **8,638,784** (4.94M / 3.70M) | [`lstm_hidden256.yaml`](../../configs/ablation/lstm_hidden256.yaml) | `runs/ablation_lstm_hidden256/metrics.jsonl` |
-| **TF = 0.5** | `teacher_forcing`: `1.0 → 0.8` → cố định **`0.5`** | 26,313,536 (15.65M / 10.67M) | [`lstm_tf05.yaml`](../../configs/ablation/lstm_tf05.yaml) | `runs/ablation_lstm_tf05/metrics.jsonl` |
+| **Baseline** | `embed/hidden=512`, `dropout=0.3`, `lr=1e-3`, `TF: 1.0 → 0.8` | 26,313,536 (15.65M / 10.67M) | [`baseline_lstm.yaml`](../../configs/baseline_lstm.yaml) | `checkpoints/baseline_lstm_best.pt` (Ep 20) |
+| **LR = 5e-4** | `lr`: `0.001` → **`0.0005`** | 26,313,536 (15.65M / 10.67M) | [`lstm_lr5e4.yaml`](../../configs/ablation/lstm_lr5e4.yaml) | `checkpoints/ablation_lstm_lr5e4_best.pt` (Ep 18) |
+| **Dropout = 0.1** | `dropout`: `0.3` → **`0.1`** | 26,313,536 (15.65M / 10.67M) | [`lstm_dropout01.yaml`](../../configs/ablation/lstm_dropout01.yaml) | `checkpoints/ablation_lstm_dropout01_best.pt` (Ep 16) |
+| **Hidden = 256** | `embed_dim` & `hidden_dim`: `512` → **`256`** | **8,638,784** (4.94M / 3.70M) | [`lstm_hidden256.yaml`](../../configs/ablation/lstm_hidden256.yaml) | `checkpoints/ablation_lstm_hidden256_best.pt` (Ep 19) |
+| **TF = 0.5** | `teacher_forcing`: `1.0 → 0.8` → cố định **`0.5`** | 26,313,536 (15.65M / 10.67M) | [`lstm_tf05.yaml`](../../configs/ablation/lstm_tf05.yaml) | `checkpoints/ablation_lstm_tf05_best.pt` (Ep 18) |
 
 > **Lưu ý kỹ thuật về file log `runs/baseline_lstm/metrics.jsonl`:**
-> Do [`Trainer.fit()`](../../src/training/trainer.py#L297) mở file `metrics.jsonl` ở chế độ append (`"a"`), file `runs/baseline_lstm/metrics.jsonl` hiện chứa **62 dòng** từ 3 lần chạy nối tiếp:
+> Do trainer cũ mở `metrics.jsonl` ở chế độ append (`"a"`), file `runs/baseline_lstm/metrics.jsonl` hiện chứa **62 dòng** từ 3 lần chạy nối tiếp:
 > - **Dòng 1–22 (24/11)**: cấu hình cũ (`embed_dim=256`, `tf=0.5`, `batch_size=64`, ReduceLROnPlateau) — best `21.35`.
 > - **Dòng 23–42 (26/11)**: cấu hình trung gian (`embed_dim=512`, Input Feeding + Residual + ReduceLROnPlateau) — best `24.86`.
-> - **Dòng 43–62 (28/11, W&B `run-20261128_112757-no2q2a5i`)**: bản Baseline cuối cùng khớp với [`configs/baseline_lstm.yaml`](../../configs/baseline_lstm.yaml) và checkpoint `checkpoints/baseline_lstm_best.pt` — best **`25.15`**.
+> - **Dòng 43–62 (28/11, W&B `run-20261128_112757-no2q2a5i`)**: bản Baseline cuối cùng khớp với `checkpoints/baseline_lstm_best.pt` — best **`25.15`**.
 >
-> Mọi số liệu phân tích và bảng đối sánh trong báo cáo này đều lấy đúng **20 epoch sạch của lần chạy cuối** (dòng 43–62).
+> Mọi số liệu phân tích log 20 epoch ở Mục 2.3 và Mục 3 đều lấy đúng **20 epoch sạch của lần chạy cuối** (dòng 43–62).
 
 ---
 
-## 2. Bảng Tổng hợp Kết quả (Validation Set — 1,553 câu)
+## 2. Bảng Tổng hợp Kết quả (Test Chuẩn & Validation)
 
-| Mô hình | Best Val BLEU (Ep) | Δ BLEU vs Base | P1 / P2 / P3 / P4 @ Best | Best Val Loss / PPL (Ep) | Ep 20 Train Loss (PPL) | Ep 20 Val Loss (PPL) | Gap Ep 20 (`Val − Train`) | Epoch lập đỉnh mới | Peak VRAM | Tổng thời gian (TB/ep = Tr + Val) | Checkpoint |
+### 2.1. Kết quả Chuẩn trên Tập Test (`tst2013`, 1,268 câu — `beam_size=4, length_penalty=0.6`, PPL `ε=0`)
+
+| Mô hình | Best Ep | Test BLEU | Δ BLEU vs Base | P1 / P2 / P3 / P4 | BP (`sys / ref`) | Test Loss (`ε=0`) | Test PPL (`ε=0`) | Tốc độ giải mã (GPU) | File kết quả |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **LR = 5e-4** | 18 | **27.48** | **+0.29** | **62.17 / 36.20 / 22.03 / 13.74** | 0.9567 (0.9576) | 2.4070 | 11.10 | **29.95s (42.34 câu/s)** | [`eval_test_ablation_lr5e4.json`](../../outputs/eval_test_ablation_lr5e4.json) |
+| **Baseline** | 20 | **27.19** | 0.00 | 61.87 / 35.84 / 21.69 / 13.39 | 0.9598 (0.9606) | **2.3850** | **10.86** | 30.69s (41.32 câu/s) | [`eval_test_baseline_lstm.json`](../../outputs/eval_test_baseline_lstm.json) |
+| **Dropout = 0.1** | 16 | 26.74 | -0.45 | 60.96 / 34.91 / 21.20 / 13.22 | **0.9622** (0.9629) | 2.4639 | 11.75 | 31.48s (40.28 câu/s) | [`eval_test_ablation_dropout01.json`](../../outputs/eval_test_ablation_dropout01.json) |
+| **Hidden = 256** | 19 | 26.17 | -1.02 | 61.29 / 34.99 / 21.12 / 13.03 | 0.9440 (0.9456) | 2.5035 | 12.22 | 32.35s (39.20 câu/s) | [`eval_test_ablation_hidden256.json`](../../outputs/eval_test_ablation_hidden256.json) |
+| **TF = 0.5** | 18 | 25.12 | **-2.07** | 59.98 / 33.78 / 19.70 / 11.72 | 0.9603 (0.9611) | 2.6918 | 14.76 | 34.93s (36.30 câu/s) | [`eval_test_ablation_tf05.json`](../../outputs/eval_test_ablation_tf05.json) |
+
+*Độ dài bản dịch thực tế (`sys_len` so với `ref_len = 33,722`): `dropout01` (`32,470`), `tf05` (`32,410`), `baseline` (`32,392`), `lr5e4` (`32,291`), `hidden256` (`31,886`).*
+
+### 2.2. Phân tích Test BLEU theo Nhóm Độ dài Câu nguồn
+
+| Nhóm độ dài (số từ nguồn) | Số câu (Tỷ lệ) | Baseline (BP) | LR = 5e-4 (BP) | Dropout = 0.1 (BP) | Hidden = 256 (BP) | TF = 0.5 (BP) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1–10 từ** | 292 (23.03%) | 28.36 (0.9538) | **29.42** (0.9609) | 27.09 (0.9661) | 27.77 (0.9466) | 26.05 (0.9687) |
+| **11–20 từ** | 445 (35.09%) | 27.72 (0.9388) | **28.23** (0.9308) | 27.98 (0.9503) | 27.29 (0.9381) | 27.12 (0.9434) |
+| **21–35 từ** | 363 (28.63%) | **27.28** (0.9704) | **27.28** (0.9687) | 26.55 (0.9783) | 25.79 (0.9517) | 24.42 (0.9694) |
+| **>35 từ** | 168 (13.25%) | 26.42 (0.9663) | **26.71** (0.9628) | 25.89 (0.9516) | 25.36 (0.9392) | 24.11 (0.9613) |
+
+**Nhận xét nhanh theo độ dài:**
+- **`lr5e4` dẫn đầu hoặc đồng hạng nhất ở cả 4 nhóm độ dài**, đặc biệt vượt Baseline **`+1.06` BLEU** ở nhóm câu ngắn `1–10` từ (`29.42` vs `28.36`) và **`+0.51` BLEU** ở nhóm `11–20` từ (`28.23` vs `27.72`).
+- Tất cả 5 mô hình đều giảm dần điểm BLEU ở câu dài `>35` từ, trong đó **`tf05` sụt nặng nhất** ở nhóm `21–35` từ (`24.42`, `-2.86` vs Baseline) và `>35` từ (`24.11`, `-2.31` vs Baseline), phản ánh hạn chế truyền ngữ cảnh xa khi decoder thiếu ổn định từ giai đoạn đầu.
+- **`hidden256`** giữ khoảng cách khá hẹp ở câu ngắn (`-0.59` trên `1–10` từ, `-0.43` trên `11–20` từ) nhưng **tụt rõ ở câu trung bình–dài (`-1.49` trên `21–35` từ)** kèm `BP` thấp nhất ở 3/4 nhóm.
+
+### 2.3. Đối sánh với Kết quả Validation & Chi phí Huấn luyện (`tst2012`, 1,553 câu — `beam_size=5, α=1.0`, Loss `ε=0.1`)
+
+| Mô hình | Test BLEU | Best Val BLEU (Ep) | Δ Val vs Base | Best Val Loss / PPL `ε=0.1` (Ep) | Ep 20 Train Loss (PPL) | Ep 20 Val Loss (PPL) | Gap Ep 20 (`Val − Train`) | Epoch lập đỉnh | Peak VRAM | Tổng thời gian (TB/ep = Tr + Val) | Checkpoint |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **LR = 5e-4** | **25.17** (18) | **+0.02** | 58.19 / 32.99 / 19.43 / 11.75 | 3.4855 / 32.64 (18) | 3.3064 (27.29) | 3.4860 (32.66) | +0.1796 | 15/20 | 2,350.0 MB | 202.53 phút (607.6s = 594.5s + 13.1s) | 302 MB |
-| **Baseline** | **25.15** (20) | 0.00 | **58.43 / 33.15 / 19.57 / 11.77** | **3.4692 / 32.11** (18) | 3.2242 (25.13) | 3.4875 (32.70) | +0.2633 | **18/20** | 2,350.0 MB | 202.34 phút (607.0s = 594.2s + 12.8s) | 302 MB |
-| **Dropout = 0.1** | 24.51 (16) | -0.64 | 57.12 / 31.91 / 18.65 / 11.14 | 3.5659 / 35.37 (13) | **2.5472 (12.77)** | 3.6193 (37.31) | **+1.0721** | 14/20 | 2,350.0 MB | 200.60 phút (601.8s = 588.8s + 13.0s) | 302 MB |
-| **Hidden = 256** | 24.34 (19) | -0.81 | 57.70 / 32.41 / 18.86 / 11.24 | 3.5394 / 34.45 (20) | 3.6235 (37.47) | 3.5394 (34.45) | -0.0841 | 15/20 | **1,001.1 MB** | **141.10 phút** (423.3s = 414.1s + 9.2s) | **99 MB** |
-| **TF = 0.5** | 22.84 (18) | **-2.31** | 56.56 / 31.04 / 17.24 / 9.76 | 3.6955 / 40.27 (20) | 3.7591 (42.91) | 3.6955 (40.27) | -0.0636 | 17/20 | 2,350.2 MB | 205.38 phút (616.1s = 603.2s + 12.9s) | 302 MB |
+| **LR = 5e-4** | **27.48** | **25.17** (18) | **+0.02** | 3.4855 / 32.64 (18) | 3.3064 (27.29) | 3.4860 (32.66) | +0.1796 | 15/20 | 2,350.0 MB | 202.53 phút (607.6s = 594.5s + 13.1s) | 302 MB |
+| **Baseline** | 27.19 | **25.15** (20) | 0.00 | **3.4692 / 32.11** (18) | 3.2242 (25.13) | 3.4875 (32.70) | +0.2633 | **18/20** | 2,350.0 MB | 202.34 phút (607.0s = 594.2s + 12.8s) | 302 MB |
+| **Dropout = 0.1** | 26.74 | 24.51 (16) | -0.64 | 3.5659 / 35.37 (13) | **2.5472 (12.77)** | 3.6193 (37.31) | **+1.0721** | 14/20 | 2,350.0 MB | 200.60 phút (601.8s = 588.8s + 13.0s) | 302 MB |
+| **Hidden = 256** | 26.17 | 24.34 (19) | -0.81 | 3.5394 / 34.45 (20) | 3.6235 (37.47) | 3.5394 (34.45) | -0.0841 | 15/20 | **1,001.1 MB** | **141.10 phút** (423.3s = 414.1s + 9.2s) | **99 MB** |
+| **TF = 0.5** | 25.12 | 22.84 (18) | **-2.31** | 3.6955 / 40.27 (20) | 3.7591 (42.91) | 3.6955 (40.27) | -0.0636 | 17/20 | 2,350.2 MB | 205.38 phút (616.1s = 603.2s + 12.9s) | 302 MB |
 
-*Ghi chú: Cả 5 run đều hoàn tất đủ 20/20 epoch; chưa có run nào dừng sớm (`early_stopping_counter` cuối cùng: Baseline `0`, Hidden256 `1`, LR5e4 `2`, TF05 `2`, Dropout01 `4/5`).*
+*Ghi chú về chênh lệch thang đo giữa Test và Validation:*
+1. **Test BLEU cao hơn Val BLEU khoảng `2.0–2.3` điểm** trên cả 5 mô hình (`27.19` vs `25.15`, `27.48` vs `25.17`, v.v.), phản ánh khác biệt phân bố giữa `tst2013` và `tst2012` kết hợp với thiết lập giải mã chuẩn `beam_size=4, α=0.6`.
+2. **Test PPL (`10.86–14.76`) thấp hơn nhiều so với Val PPL (`32.11–40.27`)** vì lúc train/val dùng `label_smoothing = 0.1` (cộng thêm entropy sàn vào Cross-Entropy loss), còn `scripts/evaluate.py` tính unsmoothed Cross-Entropy (`label_smoothing = 0.0`) theo chuẩn báo cáo.
+3. Cả 5 run đều hoàn tất đủ 20/20 epoch; chưa có run nào dừng sớm (`early_stopping_counter` cuối cùng: Baseline `0`, Hidden256 `1`, LR5e4 `2`, TF05 `2`, Dropout01 `4/5`).
 
 ---
 
@@ -154,56 +188,55 @@ Mỗi ablation chỉ thay đổi **đúng 1 nhóm siêu tham số** so với Bas
 
 ## 4. Phân tích Chuyên sâu từng Ablation
 
-### 4.1. `ablation_lstm_lr5e4` (`lr = 5e-4` vs `1e-3`) — Tương đương Baseline, kiểm soát overfit nhỉnh hơn nhẹ
-- **Tốc độ hội tụ**: 5 epoch đầu chậm hơn Baseline một chút (`val_loss = 4.3975` vs `4.3430` ở Ep 1), nhưng bắt kịp tại Ep 6 (`3.7318` vs `3.7338`) và **dẫn đầu về Val BLEU từ Ep 10 đến Ep 16** (đạt `24.99` ở Ep 16 so với `24.82` của Baseline).
-- **Tổng quát hóa**: Đạt Best Val BLEU **`25.17`** (+0.02 so với Baseline — gần như tương đương trong biên độ dao động ngẫu nhiên), giữ `Val − Train gap` thấp hơn (`+0.1796` vs `+0.2633` ở Ep 20), tuy nhiên Best Val Loss (`3.4855`, PPL `32.64`) vẫn nhỉnh hơn nhẹ so với Baseline (`3.4692`, PPL `32.11`).
-- **Kết luận**: Cả `1e-3` và `5e-4` đều là mức learning rate hiệu quả cho BiLSTM 26.3M tham số + AdamW. Điểm đáng chú ý là Baseline (`1e-3`) vẫn lập đỉnh mới ngay ở Ep 20 (`25.15`, `es = 0`), trong khi `5e-4` có dấu hiệu chững lại ở 2 epoch cuối khi LR xuống `1.25e-4`.
+### 4.1. `ablation_lstm_lr5e4` (`lr = 5e-4` vs `1e-3`) — Vượt Baseline trên tập Test (`+0.29` BLEU)
+- **Kết quả Test**: Đạt **`27.48` Test BLEU** (cao nhất trong cả 5 thử nghiệm, **vượt Baseline `+0.29` điểm**), dẫn đầu đồng đều cả 4 mức n-gram precision (`P1–P4 = 62.17 / 36.20 / 22.03 / 13.74`) và dẫn đầu/đồng hạng nhất ở tất cả các nhóm độ dài câu (nhất là câu `1–10` từ với `+1.06` BLEU).
+- **Diễn biến huấn luyện**: 5 epoch đầu hội tụ chậm hơn Baseline đôi chút (`val_loss = 4.3975` vs `4.3430` ở Ep 1), nhưng bắt kịp ở Ep 6 và **dẫn trước về Val BLEU từ Ep 10 đến Ep 16** (`24.99` vs `24.82`). Khoảng cách tổng quát hóa ở Ep 20 (`+0.1796`) nhỏ hơn Baseline (`+0.2633`).
+- **Điểm đáng chú ý**: Baseline vẫn giữ được **Test PPL (`ε=0`) tốt hơn** (`10.86` vs `11.10`) và Val Loss thấp hơn (`3.4692` vs `3.4855`), nhưng `lr = 5e-4` sinh chuỗi mượt và khớp cụm từ thực tế tốt hơn khi giải mã Beam Search (`beam=4, α=0.6`).
 
-### 4.2. `ablation_lstm_dropout01` (`dropout = 0.1` vs `0.3`) — Overfitting điển hình
-- **Giai đoạn đầu (Ep 1–9)**: Do ít nhiễu điều chuẩn, mô hình học rất nhanh và dẫn đầu toàn bộ 5 run suốt 9 epoch đầu (`16.20` ở Ep 1; `23.55` ở Ep 9).
-- **Giai đoạn sau (Ep 10–20)**: Quá khớp thể hiện rõ trên cả 3 chỉ số:
-  - Train Loss tụt xuống **`2.5472`** (Train PPL = **`12.77`**, bằng ~50% so với Baseline `25.13`).
-  - Val Loss chạm đáy sớm tại Ep 13 (`3.5659`) rồi **tăng ngược** liên tục lên `3.6193` ở Ep 20.
-  - Khoảng cách `Val − Train` phình lên **`+1.0721`** (gấp **4.07 lần** Baseline).
-  - Val BLEU đạt đỉnh `24.51` ở Ep 16 rồi giảm 4 epoch liên tiếp (`24.43 → 24.22 → 24.14 → 24.10`, `early_stopping_counter = 4/5`).
-- **Kết luận**: `dropout = 0.3` là ngưỡng regularization cần thiết cho mô hình 26.3M tham số trên tập 132k câu; hạ xuống `0.1` gây mất `-0.64` BLEU và làm mô hình học thuộc dữ liệu train.
+### 4.2. `ablation_lstm_dropout01` (`dropout = 0.1` vs `0.3`) — Overfitting rõ rệt làm giảm hiệu năng Test
+- **Giai đoạn đầu (Ep 1–9)**: Do ít nhiễu điều chuẩn, mô hình học nhanh và dẫn đầu cả 5 run suốt 9 epoch đầu (`16.20` ở Ep 1; `23.55` ở Ep 9).
+- **Giai đoạn sau (Ep 10–20)**: Quá khớp bộc lộ rõ: Train Loss tụt xuống `2.5472` (`Train PPL = 12.77`, bằng một nửa Baseline), Val Loss chạm đáy ở Ep 13 (`3.5659`) rồi tăng ngược lên `3.6193`, khoảng cách `Val − Train` phình lên **`+1.0721`** (gấp `4.07` lần Baseline), và Val BLEU giảm liên tiếp 4 epoch cuối (`24.51 → 24.10`, `es = 4/5`).
+- **Kết quả Test**: Tại checkpoint Ep 16 (lưu trước khi tụt nặng ở Ep 17–20), mô hình đạt **`26.74` Test BLEU (`-0.45` vs Baseline)** và Test PPL tăng lên `11.75` (`+0.89`). Dù có `BP` cao nhất (`0.9622`), độ chính xác n-gram `P1–P3` đều kém hơn cả `hidden256` hoặc Baseline.
+- **Kết luận**: `dropout = 0.3` là ngưỡng regularization cần thiết cho BiLSTM 26.3M tham số trên tập 132k câu.
 
-### 4.3. `ablation_lstm_hidden256` (`embed/hidden = 256` vs `512`) — Cân bằng hiệu năng / chi phí rất tốt
-- **Hiệu năng**: Giảm **67.2%** số tham số (`26.31M → 8.64M`) nhưng chỉ mất **`-0.81` BLEU** (`25.15 → 24.34`), đồng thời đạt Best Val Loss (`3.5394`, PPL `34.45`) **tốt hơn cả `dropout01`** (`3.5659` min / `3.6193` final).
-- **Hiệu suất tài nguyên & Tốc độ**:
-  - Peak VRAM giảm **57.4%** (`2,350.0 MB → 1,001.1 MB`).
-  - Dung lượng checkpoint giảm **67.2%** (`302 MB → 99 MB`).
-  - Tổng thời gian train 20 epoch giảm **30.3%** (`202.34 phút → 141.10 phút`; `423.3s/ep` vs `607.0s/ep`); tốc độ Val Beam Search giảm **28.1%** (`9.2s` vs `12.8s`).
-- **Dấu hiệu dung lượng giới hạn (mild underfitting)**: `Val Loss < Train Loss` xuyên suốt 20 epoch (`gap = -0.0841` tại Ep 20) và Val Loss vẫn giảm đều tới epoch cuối (`3.5441 → 3.5394`).
-- **Kết luận**: Lựa chọn rất hợp lý khi triển khai trên phần cứng hạn chế VRAM hoặc ưu tiên tốc độ suy luận. Nếu tiếp tục tối ưu cấu hình `hidden=256`, có thể thử giảm dropout xuống ~`0.2` hoặc tăng số epoch.
+### 4.3. `ablation_lstm_hidden256` (`embed/hidden = 256` vs `512`) — Gọn nhẹ vượt trội, hạn chế ở độ dài câu & BP
+- **Đánh đổi hiệu năng / tài nguyên**: Giảm **67.2%** số tham số (`26.31M → 8.64M`), **57.4%** Peak VRAM (`2,350 MB → 1,001 MB`), **67.2%** kích thước checkpoint (`302 MB → 99 MB`) và **30.3%** thời gian train (`202.34 → 141.10` phút). Đổi lại, Test BLEU giảm **`-1.02` điểm** (`26.17` vs `27.19`) và Test PPL (`ε=0`) tăng lên `12.22` (`+1.36`).
+- **Cơ chế sụt BLEU trên Test**:
+  - Tuy `P1` (`61.29`) và `P2` (`34.99`) nhỉnh hơn `dropout01` (`60.96 / 34.91`), `hidden256` lại có **`BP` thấp nhất trong cả 5 run (`0.9440`, `sys_len = 31,886` vs `ref_len = 33,722`)** — bản dịch ngắn hơn tham chiếu ~5.4%, làm mất khoảng `0.4–0.5` điểm BLEU trực tiếp từ hệ số phạt độ dài.
+  - Theo bucket độ dài, mô hình giữ được phong độ khá tốt ở câu `≤20` từ (`-0.59` và `-0.43`) nhưng yếu rõ ở câu `21–35` từ (`25.79`, `-1.49` vs Baseline).
+- **Dấu hiệu dung lượng giới hạn**: `Val Loss < Train Loss` suốt 20 epoch (`gap = -0.0841`) và Val Loss vẫn đang giảm tại Ep 20 (`3.5394`). Nếu tối ưu tiếp cho cấu hình nhỏ này, có thể thử giảm `dropout` xuống `0.2` hoặc tăng `length_penalty` khi decode.
 
-### 4.4. `ablation_lstm_tf05` (`TF = 0.5` cố định vs `1.0 → 0.8`) — Suy giảm nặng nhất (`-2.31` BLEU)
-- **Tác động mạnh nhất**: Best Val BLEU giảm sâu xuống **`22.84`** (`-2.31` BLEU so với Baseline); precision bậc cao tụt mạnh nhất (`P4: 11.77 → 9.76`, giảm `2.01` điểm; `P3: 19.57 → 17.24`, giảm `2.33` điểm), cho thấy khả năng sinh cụm từ dài và độ trôi chảy bị ảnh hưởng nghiêm trọng.
-- **Nguyên nhân từ log**:
-  - Áp đặt `TF = 0.5` ngay từ Epoch 1 buộc decoder học trên các token dự đoán sai ngẫu nhiên ở giai đoạn đầu → Epoch 1 Train Loss cao vọt (`5.7402` vs `4.9571`) và Val BLEU chỉ đạt `11.07` (`-3.36` vs Baseline).
-  - Dù đến Ep 13 (khi giảm LR), `tf05` tăng mạnh nhất (`+1.19` BLEU) nhờ cập nhật gradient ổn định hơn, khoảng cách hội tụ tạo ra ở giai đoạn đầu không thể san lấp (Ep 20 Val PPL vẫn là `40.27` so với `32.70` của Baseline).
-- **Kết luận**: Giảm Teacher Forcing theo lịch trình nhẹ (`1.0 → 0.8`) vượt trội hoàn toàn so với đặt cố định `0.5` từ đầu.
+### 4.4. `ablation_lstm_tf05` (`TF = 0.5` cố định vs `1.0 → 0.8`) — Suy giảm nặng nhất trên cả Val lẫn Test
+- **Kết quả Test & Val**: Kém nhất ở mọi chỉ số — Test BLEU **`25.12` (`-2.07` vs Baseline)**, Test PPL (`ε=0`) vọt lên **`14.76` (`+3.90` vs Baseline)**; Val BLEU `22.84` (`-2.31`).
+- **Tổn thất nặng nhất ở cấu trúc dài**: Precision bậc cao giảm sâu (`P4: 11.72` vs `13.39`; `P3: 19.70` vs `21.69`) và nhóm câu `21–35` từ tụt tới **`-2.86` BLEU** (`24.42` vs `27.28`).
+- **Nguyên nhân từ log**: Ép `TF = 0.5` ngay từ Epoch 1 khiến decoder nhận token tự sinh sai ngẫu nhiên ở giai đoạn đầu (`Ep 1 Train Loss = 5.7402`, `Val BLEU = 11.07`). Dù được hưởng lợi mạnh nhất khi giảm LR tại Ep 13 (`+1.19` BLEU), mô hình không thể san lấp khoảng cách hội tụ với Baseline.
 
 ---
 
-## 5. Các Hiện tượng & Phát hiện Kỹ thuật từ Log
+## 5. Các Hiện tượng & Phát hiện Kỹ thuật từ Log & Đánh giá Test
 
 1. **Train Loss nhích tăng nhẹ ở các epoch cuối (Ep 17–20)**:
    - Xuất hiện trên `baseline_lstm` (`3.2230 → 3.2242`), `lr5e4` (`3.3009 → 3.3064`) và `hidden256` (`3.6140 → 3.6235`).
-   - Nguyên nhân trực tiếp từ lịch giảm tuyến tính `cur_tf` trong [`Trainer.fit()`](../../src/training/trainer.py#L222-L227): ở Epoch 18–20, `teacher_forcing_ratio` tiếp tục hạ về `0.8000` đúng lúc learning rate đã giảm còn `2.5e-4` (hoặc `1.25e-4`), làm bài toán train khó hơn một chút dù chất lượng Val vẫn giữ vững/tăng.
+   - Nguyên nhân trực tiếp từ lịch giảm tuyến tính `cur_tf`: ở Epoch 18–20, `teacher_forcing_ratio` tiếp tục hạ về `0.8000` đúng lúc learning rate đã giảm còn `2.5e-4` (hoặc `1.25e-4`), làm loss train khó hơn nhẹ dù chất lượng giải mã trên Val/Test vẫn cải thiện.
 2. **Tại sao `Val Loss < Train Loss` ở `tf05` và `hidden256`?**
-   - Không phải do mô hình tổng quát hóa "siêu việt", mà do [`Trainer.validate()`](../../src/training/trainer.py#L166-L178) luôn đánh giá bằng `TF = 1.0` và tắt Dropout (`model.eval()`), vốn là điều kiện dễ hơn so với lúc train (`TF = 0.5` hoặc `dropout = 0.3` trên mạng nhỏ 8.6M tham số).
-3. **Thứ tự mức độ nhạy cảm của siêu tham số** (theo `|Δ Best Val BLEU|`):
-   $$\text{Teacher Forcing } (-2.31) \;>\; \text{Hidden/Embed Dim } (-0.81) \;>\; \text{Dropout } (-0.64) \;>\; \text{Learning Rate } (+0.02)$$
-4. **Khoảng trống hiện tại trong pipeline log/đánh giá**:
-   - Chưa chạy đánh giá các checkpoint trong `checkpoints/` trên tập **Test** (`1,268` câu `test.en/vi`).
-   - Trường `val_bp` (Brevity Penalty) đang ghi `null` trong tất cả 5 file `metrics.jsonl` hiện tại.
-   - `metrics.jsonl` ghi nối tiếp (`"a"`) nên chạy lại cùng `log_dir` sẽ gộp log các run trước (như tại `runs/baseline_lstm/metrics.jsonl`).
+   - Không phải do tổng quát hóa tốt hơn, mà do quá trình `validate()` luôn dùng `TF = 1.0` và tắt Dropout (`model.eval()`), dễ hơn đáng kể so với điều kiện train (`TF = 0.5` hoặc `dropout = 0.3` trên mạng 8.64M tham số).
+3. **Khác biệt giữa thứ hạng PPL và BLEU (Baseline vs `lr5e4`, và `dropout01` vs `hidden256`)**:
+   - **`Baseline` vs `lr5e4`**: Baseline đạt phân phối xác suất token tốt hơn trên cả Val PPL (`32.11` vs `32.64`) lẫn Test PPL `ε=0` (`10.86` vs `11.10`), nhưng `lr5e4` lại đạt Test BLEU cao hơn (`27.48` vs `27.19`). Điều này cho thấy Cross-Entropy ở cấp từng token (với `TF = 1.0`) không đồng biến tuyệt đối với chất lượng chuỗi Beam Search (`beam = 4`).
+   - **`dropout01` (Ep 16) vs `hidden256` (Ep 19)**: Trên Val Loss `ε=0.1` tại cuối Ep 20, `hidden256` (`3.5394`) tốt hơn `dropout01` (`3.6193`); nhưng khi lấy **best checkpoint** đánh giá không làm mượt nhãn trên tập Test (`ε=0`), `dropout01` Ep 16 đạt Test Loss/PPL (`2.4639 / 11.75`) và Test BLEU (`26.74`) đều tốt hơn `hidden256` (`2.5035 / 12.22`, BLEU `26.17`).
+4. **Thứ tự độ nhạy siêu tham số** (nhất quán trên cả Val lẫn Test theo `|Δ BLEU|`):
+   - **Trên Val (`tst2012`, `beam=5, α=1.0`)**:
+     $$\text{Teacher Forcing } (-2.31) \;>\; \text{Hidden/Embed Dim } (-0.81) \;>\; \text{Dropout } (-0.64) \;>\; \text{Learning Rate } (+0.02)$$
+   - **Trên Test (`tst2013`, `beam=4, α=0.6`)**:
+     $$\text{Teacher Forcing } (-2.07) \;>\; \text{Hidden/Embed Dim } (-1.02) \;>\; \text{Dropout } (-0.45) \;>\; \text{Learning Rate } (+0.29)$$
+5. **Tốc độ suy luận Beam Search trên tập Test**:
+   - Toàn bộ 5 checkpoint chạy trên 1,268 câu chỉ mất `29.95s – 34.93s` (`36.30 – 42.34 câu/giây`). Đáng chú ý là `hidden256` (`39.20 câu/s`) không nhanh hơn `baseline` (`41.32 câu/s`) trong `scripts/evaluate.py` (không dùng bucketing, mỗi bước decode bị chi phối bởi overhead vòng lặp Python/step và độ dài câu sinh ra hơn là phép nhân ma trận), khác với lúc train có bucketing (`hidden256` nhanh hơn `-30.3%`).
+6. **Trạng thái hoàn thiện pipeline**:
+   - Khoảng trống về **đánh giá Test (`tst2013`)** và **Brevity Penalty (`BP`)** ở phiên bản báo cáo trước đã được hoàn tất đầy đủ qua [`scripts/evaluate.py`](../../scripts/evaluate.py). Điểm cần lưu ý duy nhất còn lại là file `runs/baseline_lstm/metrics.jsonl` vẫn chứa log nối tiếp của 3 lần chạy cũ ở dòng 1–42.
 
 ---
 
 ## 6. Khuyến nghị Bước tiếp theo
 
-1. **Đánh giá trên tập Test (`test.en` / `test.vi`)** cho cả 5 checkpoint tốt nhất (`baseline_lstm_best.pt` và 4 file `ablation_*_best.pt`) để bổ sung cột **Test BLEU (SacreBLEU + P1–P4 + BP)** vào báo cáo chính thức.
-2. **Giữ cấu hình Baseline** (`embed/hidden=512`, `dropout=0.3`, `TF: 1.0 → 0.8`) làm chuẩn đối sánh với **Transformer** ở giai đoạn tiếp theo (hoặc thử nghiệm kết hợp `lr=5e-4` ở giai đoạn đầu nếu cần độ ổn định cao hơn).
-3. **Chuẩn hóa logging trong `Trainer`**: ghi đè hoặc tách thư mục con theo timestamp cho `metrics.jsonl` và lưu đầy đủ `val_bp` từ kết quả `compute_corpus_bleu`.
+1. **Đưa cả `Baseline` (`27.19` Test BLEU, `10.86` PPL) và `ablation_lstm_lr5e4` (`27.48` Test BLEU, `11.10` PPL)** vào bảng đối sánh chuẩn với mô hình **Transformer** (cùng hệ quy chiếu `beam_size=4`, `length_penalty=0.6`, PPL `ε=0` trên `tst2013`).
+2. **Phân tích lỗi định tính (`notebooks/02_error_analysis.ipynb`)** trực tiếp từ trường `translations` trong `outputs/eval_test_*.json`, tập trung vào nhóm câu `>35` từ (`24.11 – 26.71` BLEU) và hiện tượng dịch ngắn (`BP = 0.9440`) của `hidden256`.
+3. **Nếu triển khai biến thể gọn nhẹ `hidden256`**, có thể thử tăng `length_penalty` (ví dụ `0.8 – 1.0`) khi suy luận để khắc phục tình trạng `BP = 0.9440`, hoặc fine-tune với `dropout = 0.2`.
