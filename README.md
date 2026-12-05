@@ -69,6 +69,9 @@ dich-may-Anh-Viet/
 │   ├── train.py                             # Huấn luyện từ đầu theo file config YAML
 │   ├── evaluate.py                          # Đánh giá đơn lẻ 1 checkpoint trên val/test
 │   └── translate.py                         # Dịch câu bất kỳ & xuất Attention Map
+├── demo/
+│   └── index.html                           # Giao diện web dịch Anh–Việt (2 cột + chọn mô hình)
+├── app_demo.py                              # Máy chủ web Demo cục bộ (stdlib HTTP + PyTorch)
 ├── requirements.txt
 └── README.md
 ```
@@ -133,8 +136,16 @@ Kết quả tổng hợp được xuất ra:
 
 ---
 
-## 5. Suy luận, Đánh giá & Huấn luyện Nhanh
+## 5. Giao diện Web Demo, Suy luận & Huấn luyện Nhanh
 
+- **Khởi chạy Giao diện Web Demo dịch Anh–Việt (cột trái nhập EN, cột phải xuất VI, chọn mô hình & Beam/Greedy):**
+  ```bash
+  # Tự động mở trình duyệt tại http://127.0.0.1:7860
+  python app_demo.py --open-browser
+
+  # Hoặc nạp sẵn 2 mô hình chính vào bộ nhớ ngay khi bật
+  python app_demo.py --preload transformer_preln baseline_lstm --open-browser
+  ```
 - **Dịch 1 câu tiếng Anh và xuất Attention Heatmap so sánh 2 mô hình:**
   ```bash
   python scripts/translate.py --text "We had an amazing local woman who guided us ." --strategy beam --beam-size 4 --length-penalty 0.6

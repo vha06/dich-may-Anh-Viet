@@ -1,0 +1,673 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dịch máy Anh–Việt | Seq2Seq &amp; Transformer</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-muted: #f1f5f9;
+      --border: #cbd5e1;
+      --border-soft: #e2e8f0;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --danger: #b91c1c;
+      --danger-bg: #fef2f2;
+      --danger-border: #fecaca;
+      --success: #0f766e;
+      --radius: 0.625rem;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .page-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 2.5rem;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem 1.5rem;
+      padding-bottom: 1rem;
+      margin-bottom: 1.25rem;
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.375rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+
+    .brand p {
+      margin: 0.25rem 0 0;
+      font-size: 0.875rem;
+      color: var(--text-secondary);
+    }
+
+    .device-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.375rem 0.75rem;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .status-dot {
+      width: 0.5rem;
+      height: 0.5rem;
+      border-radius: 50%;
+      background: #16a34a;
+      flex-shrink: 0;
+    }
+
+    /* Controls Bar */
+    .controls-card {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 0.875rem 1rem;
+      margin-bottom: 1rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 0.875rem 1rem;
+    }
+
+    .control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 0.375rem;
+      flex: 1 1 280px;
+    }
+
+    .control-group.compact {
+      flex: 0 1 240px;
+    }
+
+    .control-label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+    }
+
+    select {
+      width: 100%;
+      height: 2.5rem;
+      padding: 0 0.75rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--border);
+      background-color: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.875rem;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    select:focus,
+    textarea:focus,
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .translate-action {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex: 0 0 auto;
+    }
+
+    .btn-primary {
+      height: 2.5rem;
+      padding: 0 1.375rem;
+      border: none;
+      border-radius: 0.5rem;
+      background-color: var(--accent);
+      color: #ffffff;
+      font-family: inherit;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      transition: background-color 0.15s ease;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background-color: var(--accent-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.65;
+      cursor: wait;
+    }
+
+    .shortcut-hint {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    /* Two-column Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      align-items: stretch;
+    }
+
+    .pane {
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      display: flex;
+      flex-direction: column;
+      min-height: 320px;
+    }
+
+    .pane-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.625rem 1rem;
+      border-bottom: 1px solid var(--border-soft);
+      background: var(--surface-muted);
+      border-radius: var(--radius) var(--radius) 0 0;
+    }
+
+    .pane-title {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .lang-tag {
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 0.125rem 0.375rem;
+      border-radius: 0.25rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 0.375rem;
+      padding: 0.25rem 0.625rem;
+      font-family: inherit;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .btn-ghost:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .pane-body {
+      flex: 1 1 auto;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+    }
+
+    textarea#source-text {
+      width: 100%;
+      flex: 1 1 auto;
+      min-height: 200px;
+      border: none;
+      resize: vertical;
+      background: transparent;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 1.0625rem;
+      line-height: 1.65;
+    }
+
+    textarea#source-text:focus {
+      outline: none;
+    }
+
+    textarea#source-text::placeholder {
+      color: var(--text-muted);
+    }
+
+    .output-box {
+      flex: 1 1 auto;
+      min-height: 200px;
+      font-size: 1.0625rem;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+    }
+
+    .output-placeholder {
+      color: var(--text-muted);
+    }
+
+    .pane-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      padding: 0.5rem 1rem;
+      border-top: 1px solid var(--border-soft);
+      font-size: 0.78125rem;
+      color: var(--text-muted);
+      min-height: 2.25rem;
+    }
+
+    /* Quick Examples */
+    .examples-section {
+      margin-top: 1rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .examples-label {
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-right: 0.25rem;
+    }
+
+    .chip {
+      padding: 0.375rem 0.75rem;
+      border-radius: 999px;
+      border: 1px solid var(--border-soft);
+      background: var(--surface);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 0.8125rem;
+      cursor: pointer;
+      transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    /* Error Banner & Spinner */
+    .error-banner {
+      display: none;
+      margin-top: 0.875rem;
+      padding: 0.75rem 1rem;
+      border-radius: 0.5rem;
+      background: var(--danger-bg);
+      border: 1px solid var(--danger-border);
+      color: var(--danger);
+      font-size: 0.875rem;
+      font-weight: 500;
+    }
+
+    .error-banner.visible {
+      display: block;
+    }
+
+    .spinner {
+      width: 0.9375rem;
+      height: 0.9375rem;
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      border-top-color: #ffffff;
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+      display: none;
+    }
+
+    .btn-primary.loading .spinner {
+      display: inline-block;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @media (max-width: 820px) {
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+
+      .shortcut-hint {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Dịch máy Anh – Việt</h1>
+        <p>Đối chiếu thực nghiệm Transformer Pre-LN &amp; Seq2Seq Bi-LSTM (IWSLT'15 · BPE 8k)</p>
+      </div>
+      <div class="device-badge" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="device-status">Đang kết nối máy chủ...</span>
+      </div>
+    </header>
+
+    <section class="controls-card" aria-label="Tùy chọn mô hình và giải mã">
+      <div class="control-group">
+        <label class="control-label" for="model-select">Lựa chọn mô hình</label>
+        <select id="model-select"></select>
+      </div>
+
+      <div class="control-group compact">
+        <label class="control-label" for="decode-preset">Chiến lược giải mã</label>
+        <select id="decode-preset">
+          <option value="beam|4|0.6" selected>Beam chuẩn (k=4, α=0.6)</option>
+          <option value="beam|6|1.2">Beam tối ưu (k=6, α=1.2)</option>
+          <option value="greedy|1|0.0">Greedy Search (k=1)</option>
+        </select>
+      </div>
+
+      <div class="translate-action">
+        <button id="translate-btn" type="button" class="btn-primary">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="translate-btn-label">Dịch</span>
+        </button>
+        <span class="shortcut-hint">Ctrl + Enter</span>
+      </div>
+    </section>
+
+    <section class="workspace" aria-label="Khu vực nhập và kết quả dịch">
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title"><span class="lang-tag">EN</span> Tiếng Anh (Nguồn)</span>
+          <button id="clear-btn" type="button" class="btn-ghost">Xóa</button>
+        </div>
+        <div class="pane-body">
+          <textarea
+            id="source-text"
+            maxlength="2000"
+            placeholder="Nhập câu hoặc đoạn tiếng Anh cần dịch sang tiếng Việt..."
+            aria-label="Văn bản tiếng Anh nguồn"
+          ></textarea>
+        </div>
+        <div class="pane-footer">
+          <span id="input-stats">0 từ · 0 / 2000 ký tự</span>
+          <span>Tự động tách dấu câu chuẩn IWSLT'15</span>
+        </div>
+      </div>
+
+      <div class="pane">
+        <div class="pane-header">
+          <span class="pane-title"><span class="lang-tag">VI</span> Tiếng Việt (Bản dịch)</span>
+          <button id="copy-btn" type="button" class="btn-ghost" disabled>Sao chép</button>
+        </div>
+        <div class="pane-body">
+          <div id="target-output" class="output-box output-placeholder" aria-live="polite">
+            Bản dịch tiếng Việt sẽ hiển thị ở đây sau khi bạn bấm nút "Dịch".
+          </div>
+        </div>
+        <div class="pane-footer">
+          <span id="meta-model">Chưa chạy dịch</span>
+          <span id="meta-timing">—</span>
+        </div>
+      </div>
+    </section>
+
+    <div id="error-banner" class="error-banner" role="alert"></div>
+
+    <section class="examples-section" aria-label="Ví dụ nhanh từ tập kiểm tra tst2013">
+      <span class="examples-label">Câu mẫu (tst2013):</span>
+      <button type="button" class="chip" data-example="We had an amazing local woman who guided us.">
+        #1112 Đảo cụm tính–danh
+      </button>
+      <button type="button" class="chip" data-example="I would like to talk to you about a very special group of animals.">
+        #286 Cụm danh từ dài
+      </button>
+      <button type="button" class="chip" data-example="What are you going to get out of those samples?">
+        #769 Câu hỏi Wh-
+      </button>
+      <button type="button" class="chip" data-example="Local, passionate people. That's who you have applauded.">
+        #1025 Câu ghép 2 vế
+      </button>
+    </section>
+  </main>
+
+  <script>
+    const sourceText = document.getElementById("source-text");
+    const targetOutput = document.getElementById("target-output");
+    const modelSelect = document.getElementById("model-select");
+    const decodePreset = document.getElementById("decode-preset");
+    const translateBtn = document.getElementById("translate-btn");
+    const translateBtnLabel = document.getElementById("translate-btn-label");
+    const clearBtn = document.getElementById("clear-btn");
+    const copyBtn = document.getElementById("copy-btn");
+    const inputStats = document.getElementById("input-stats");
+    const metaModel = document.getElementById("meta-model");
+    const metaTiming = document.getElementById("meta-timing");
+    const deviceStatus = document.getElementById("device-status");
+    const errorBanner = document.getElementById("error-banner");
+
+    let lastTranslation = "";
+
+    function updateInputStats() {
+      const val = sourceText.value;
+      const trimmed = val.trim();
+      const words = trimmed ? trimmed.split(/\s+/).length : 0;
+      inputStats.textContent = `${words} từ · ${val.length} / 2000 ký tự`;
+    }
+
+    function showError(msg) {
+      errorBanner.textContent = msg;
+      errorBanner.classList.add("visible");
+    }
+
+    function clearError() {
+      errorBanner.textContent = "";
+      errorBanner.classList.remove("visible");
+    }
+
+    function setLoading(isLoading) {
+      translateBtn.disabled = isLoading;
+      translateBtn.classList.toggle("loading", isLoading);
+      translateBtnLabel.textContent = isLoading ? "Đang dịch..." : "Dịch";
+    }
+
+    async function loadModels() {
+      try {
+        const res = await fetch("/api/models");
+        const data = await res.json();
+        deviceStatus.textContent = `${data.gpu_name} (${data.device})`;
+
+        modelSelect.innerHTML = "";
+        const groups = new Map();
+        for (const item of data.models) {
+          if (!groups.has(item.group)) {
+            groups.set(item.group, []);
+          }
+          groups.get(item.group).push(item);
+        }
+
+        let firstAvailable = null;
+        for (const [groupName, items] of groups.entries()) {
+          const optgroup = document.createElement("optgroup");
+          optgroup.label = groupName;
+          for (const item of items) {
+            const opt = document.createElement("option");
+            opt.value = item.key;
+            opt.textContent = item.available ? item.label : `${item.label} [Chưa tải checkpoint]`;
+            opt.disabled = !item.available;
+            if (item.available && firstAvailable === null) {
+              firstAvailable = item.key;
+            }
+            optgroup.appendChild(opt);
+          }
+          modelSelect.appendChild(optgroup);
+        }
+
+        if (firstAvailable !== null) {
+          modelSelect.value = firstAvailable;
+        } else {
+          showError("Chưa tìm thấy checkpoint nào trong checkpoints/. Hãy chạy: python scripts/download_models.py");
+        }
+      } catch (err) {
+        deviceStatus.textContent = "Mất kết nối";
+        showError("Không thể kết nối tới API /api/models. Kiểm tra lại tiến trình app_demo.py.");
+      }
+    }
+
+    async function runTranslate() {
+      clearError();
+      const text = sourceText.value;
+      if (!text.trim()) {
+        showError("Vui lòng nhập câu tiếng Anh cần dịch ở khung bên trái.");
+        sourceText.focus();
+        return;
+      }
+      if (!modelSelect.value) {
+        showError("Chưa có mô hình khả dụng để dịch.");
+        return;
+      }
+
+      const [strategy, beamStr, lpStr] = decodePreset.value.split("|");
+      setLoading(true);
+      targetOutput.classList.add("output-placeholder");
+      targetOutput.textContent = "Đang giải mã câu tiếng Việt...";
+      copyBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/translate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text,
+            model: modelSelect.value,
+            strategy,
+            beam_size: Number(beamStr),
+            length_penalty: Number(lpStr),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+
+        lastTranslation = data.translation || "";
+        targetOutput.classList.remove("output-placeholder");
+        targetOutput.textContent = lastTranslation;
+        copyBtn.disabled = !lastTranslation;
+
+        const decDesc = data.strategy === "greedy"
+          ? "Greedy (k=1)"
+          : `Beam (k=${data.beam_size}, α=${data.length_penalty})`;
+        metaModel.textContent = `${data.model_key} · ${decDesc}`;
+        metaTiming.textContent = `${data.elapsed_ms} ms · ${data.src_tokens} → ${data.tgt_tokens} BPE tokens`;
+      } catch (err) {
+        targetOutput.classList.add("output-placeholder");
+        targetOutput.textContent = "Không thể hoàn tất bản dịch.";
+        showError(err.message || "Có lỗi xảy ra trong quá trình dịch.");
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    translateBtn.addEventListener("click", runTranslate);
+
+    sourceText.addEventListener("input", updateInputStats);
+    sourceText.addEventListener("keydown", (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        event.preventDefault();
+        runTranslate();
+      }
+    });
+
+    clearBtn.addEventListener("click", () => {
+      sourceText.value = "";
+      lastTranslation = "";
+      updateInputStats();
+      clearError();
+      targetOutput.classList.add("output-placeholder");
+      targetOutput.textContent = 'Bản dịch tiếng Việt sẽ hiển thị ở đây sau khi bạn bấm nút "Dịch".';
+      copyBtn.disabled = true;
+      metaModel.textContent = "Chưa chạy dịch";
+      metaTiming.textContent = "—";
+      sourceText.focus();
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      if (!lastTranslation) return;
+      try {
+        await navigator.clipboard.writeText(lastTranslation);
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = "Đã sao chép";
+        setTimeout(() => { copyBtn.textContent = orig; }, 1500);
+      } catch {
+        showError("Trình duyệt không cho phép tự động sao chép vào clipboard.");
+      }
+    });
+
+    document.querySelectorAll(".chip[data-example]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sourceText.value = btn.getAttribute("data-example") || "";
+        updateInputStats();
+        runTranslate();
+      });
+    });
+
+    updateInputStats();
+    loadModels();
+  </script>
+</body>
+</html>
